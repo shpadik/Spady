@@ -80,6 +80,7 @@ pub fn prepare(path: &Path) -> Scene {
 
 /// The part of [`prepare`] that can fail.
 fn load_scene(path: &Path) -> Result<Scene, String> {
+    log::info!("Looking for world at: {:?}", path);
     let world =
         load_world(path).map_err(|error| format!("failed to load {}: {error}", path.display()))?;
     log::info!(
@@ -169,8 +170,9 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
 ///
 /// Android has no command-line argument and this milestone adds no UI, so the
 /// path comes from `SPADY_WORLD` when the launcher sets it, and otherwise from
-/// `<internal data dir>/world`, where the app can write without storage
-/// permissions.
+/// the app's external data directory (`.../Android/data/com.spady.client/files`)
+/// plus `world`, which is where a user can drop files without root. Falls back
+/// to the standard external app path when the platform does not provide one.
 #[cfg(target_os = "android")]
 fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> std::path::PathBuf {
     use std::path::PathBuf;
@@ -178,7 +180,9 @@ fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> s
     if let Some(path) = std::env::var_os("SPADY_WORLD") {
         return PathBuf::from(path);
     }
-    app.internal_data_path()
+    app.external_data_path()
         .map(|dir| dir.join("world"))
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/world"))
+        .unwrap_or_else(|| {
+            PathBuf::from("/storage/emulated/0/Android/data/com.spady.client/files/world")
+        })
 }
