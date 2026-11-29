@@ -29,6 +29,8 @@ use winit::event_loop::EventLoop;
 use app::App;
 use physics::Collision;
 
+pub use app::{flatten, spawn_point};
+
 /// A world that finished loading: the geometry to draw and the blocks to walk
 /// on.
 ///

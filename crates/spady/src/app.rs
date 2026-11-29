@@ -87,7 +87,7 @@ const SPAWN_HEIGHT: f32 = 20.0;
 
 /// Concatenates every chunk mesh into one vertex/index pair whose indices are
 /// rebased to the combined vertex array.
-pub(crate) fn flatten(mesh: &WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
+pub fn flatten(mesh: &WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
     let mut vertices = Vec::with_capacity(mesh.vertex_count);
     let mut indices = Vec::with_capacity(mesh.triangle_count * 3);
     for chunk in &mesh.chunks {
@@ -440,7 +440,7 @@ impl App {
 /// often the void between platforms. The centre of mass of the solid blocks
 /// describes where the build actually is, and the nearest block there with room
 /// to stand on is a spot the player can walk off.
-fn spawn_point(collision: &Collision, bounds: WorldBounds) -> Vec3 {
+pub fn spawn_point(collision: &Collision, bounds: WorldBounds) -> Vec3 {
     let target = collision.solid_center().unwrap_or_else(|| bounds.center());
     match collision.standing_spot_near(target) {
         Some(block) => Vec3::new(block.x + 0.5, block.y + 1.0, block.z + 0.5),

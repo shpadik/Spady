@@ -129,6 +129,43 @@ struct Geometry {
     index_count: u32,
 }
 
+/// The colour format used when drawing without a window.
+///
+/// sRGB because a frame that looks right here should look the same on the
+/// phone's sRGB surface.
+pub const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// A rendered frame as plain RGBA bytes, ready to be written to a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width * height * 4` bytes, row-major, top row first.
+    pub pixels: Vec<u8>,
+}
+
+/// Colour and depth targets for drawing without a window.
+///
+/// This is what makes the renderer testable off-device: the same pipeline, HUD
+/// and draw code runs, only the place the pixels land differs.
+struct Offscreen {
+    colour_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
+/// Everything a draw needs that depends on the colour format, but not on where
+/// the frame is going.
+struct FrameTargets {
+    pipeline: wgpu::RenderPipeline,
+    camera_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    hud: Hud,
+}
+
 /// Everything needed to draw the world into one window surface.
 pub struct Renderer {
     instance: wgpu::Instance,
@@ -141,6 +178,8 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     surface: Option<SurfaceState>,
+    /// Set when drawing without a window, for tests and screenshots.
+    offscreen: Option<Offscreen>,
     /// The corner readout, and the rate it last showed.
     hud: Hud,
     fps: f32,
@@ -199,105 +238,12 @@ impl Renderer {
                 trace: wgpu::Trace::Off,
             }))?;
 
-        let camera_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("camera uniform"),
-                contents: bytemuck::bytes_of(&CameraUniform {
-                    view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            },
-        );
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("camera bind group layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera bind group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("spady pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("spady shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-        });
-
-        // Layout must match `MeshVertex`: three `f32` position, three `f32`
-        // normal, then one `u32` block id.
-        const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Uint32];
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<MeshVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &ATTRIBUTES,
-        };
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("spady pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(vertex_layout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                // Back-face culling stays off until the quad winding has been
-                // confirmed on screen; depth testing already hides the interior
-                // faces of a closed mesh.
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let hud = Hud::new(&device, format);
+        let FrameTargets {
+            pipeline,
+            camera_buffer,
+            bind_group,
+            hud,
+        } = create_frame_targets(&device, format);
         let mut renderer = Self {
             instance,
             adapter,
@@ -308,11 +254,106 @@ impl Renderer {
             camera_buffer,
             bind_group,
             surface: None,
+            offscreen: None,
             hud,
             fps: 0.0,
         };
         renderer.resume(&window)?;
         Ok(renderer)
+    }
+
+    /// Creates a renderer that draws into an offscreen `width` x `height`
+    /// texture instead of a window.
+    ///
+    /// This is how the game can be looked at without a device, a display or a
+    /// GPU: the same pipeline, camera uniforms, HUD and draw code run, and
+    /// [`Self::render_to_rgba`] hands back the pixels. Nothing here needs a
+    /// window, so it works under a software Vulkan driver such as lavapipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no adapter is available or the device cannot be
+    /// created.
+    pub fn new_headless(width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            ..Default::default()
+        }))?;
+        let info = adapter.get_info();
+        log::info!("headless GPU: {} ({:?})", info.name, info.backend);
+
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("spady headless device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+            }))?;
+
+        let FrameTargets {
+            pipeline,
+            camera_buffer,
+            bind_group,
+            hud,
+        } = create_frame_targets(&device, OFFSCREEN_FORMAT);
+
+        let colour = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen colour"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            pipeline,
+            geometry: None,
+            camera_buffer,
+            bind_group,
+            surface: None,
+            offscreen: Some(Offscreen {
+                colour_view: colour.create_view(&wgpu::TextureViewDescriptor::default()),
+                depth_view: depth.create_view(&wgpu::TextureViewDescriptor::default()),
+                width,
+                height,
+            }),
+            hud,
+            fps: 0.0,
+        })
     }
 
     /// Creates (or recreates) the window surface and its depth buffer.
@@ -473,20 +514,133 @@ impl Renderer {
                 return Err("surface validation error".to_string());
             }
         };
-        let view = frame
+        let colour = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // Cloned so the surface borrow ends before `draw`, which needs all of
+        // `self`; views are refcounted handles.
+        let depth = state.depth_view.clone();
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
+        self.draw(&mut encoder, &colour, &depth);
+        self.queue.submit(Some(encoder.finish()));
+        // wgpu 30 presents through the queue rather than `SurfaceTexture`.
+        self.queue.present(frame);
+        Ok(())
+    }
+
+    /// Draws one frame into an offscreen target and returns its pixels.
+    ///
+    /// The same code path as [`Self::render`] minus the surface, so a screenshot
+    /// taken here shows what the phone would show: world, depth, and the corner
+    /// readout.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this renderer was built for a window, or when the
+    /// readback buffer cannot be mapped.
+    pub fn render_to_rgba(&mut self) -> Result<RgbaImage, String> {
+        let Some(offscreen) = self.offscreen.as_ref() else {
+            return Err("this renderer draws to a surface, not offscreen".to_string());
+        };
+        let width = offscreen.width;
+        let height = offscreen.height;
+        let colour = offscreen.colour_view.clone();
+        let depth = offscreen.depth_view.clone();
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("offscreen encoder"),
+            });
+        self.draw(&mut encoder, &colour, &depth);
+
+        // `copy_texture_to_buffer` requires 256-byte aligned rows, so the copy
+        // is padded and the padding stripped afterwards.
+        let unpadded = width * 4;
+        let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen readback"),
+            size: u64::from(padded) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: colour.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("the device failed while reading pixels back: {error}"))?;
+        receiver
+            .recv()
+            .map_err(|error| format!("the readback callback never ran: {error}"))?
+            .map_err(|error| format!("mapping the readback buffer failed: {error}"))?;
+
+        let mapped = readback
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| format!("the readback buffer is not readable: {error}"))?;
+        let mut pixels = Vec::with_capacity((unpadded * height) as usize);
+        for row in 0..height {
+            let start = (row * padded) as usize;
+            pixels.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+
+        Ok(RgbaImage {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Records the world and HUD passes into `encoder`.
+    ///
+    /// Split out of [`Self::render`] so the surface and offscreen paths cannot
+    /// drift apart.
+    fn draw(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        colour: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: colour,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -495,7 +649,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &state.depth_view,
+                    view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -524,7 +678,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: colour,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -539,11 +693,118 @@ impl Renderer {
             });
             self.hud.draw(&mut pass);
         }
+    }
+}
 
-        self.queue.submit(Some(encoder.finish()));
-        // wgpu 30 presents through the queue rather than `SurfaceTexture`.
-        self.queue.present(frame);
-        Ok(())
+/// Builds the window-independent drawing state for one colour format.
+///
+/// Shared by [`Renderer::new`] (surface) and [`Renderer::new_headless`]
+/// (offscreen), so screenshots exercise exactly the pipeline the game uses.
+fn create_frame_targets(device: &wgpu::Device, format: wgpu::TextureFormat) -> FrameTargets {
+    let camera_buffer = wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("camera uniform"),
+            contents: bytemuck::bytes_of(&CameraUniform {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        },
+    );
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("camera bind group layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("camera bind group"),
+        layout: &bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: camera_buffer.as_entire_binding(),
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("spady pipeline layout"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("spady shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+    });
+
+    // Layout must match `MeshVertex`: three `f32` position, three `f32`
+    // normal, then one `u32` block id.
+    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Uint32];
+    let vertex_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<MeshVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    };
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("spady pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vertex_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            // Back-face culling stays off until the quad winding has been
+            // confirmed on screen; depth testing already hides the interior
+            // faces of a closed mesh.
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let hud = Hud::new(&device, format);
+    FrameTargets {
+        pipeline,
+        camera_buffer,
+        bind_group,
+        hud,
     }
 }
 
