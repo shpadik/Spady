@@ -1,0 +1,19 @@
+[package]
+name = "spady-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only Minecraft Bedrock world storage layer for Spady"
+
+[dependencies]
+bedrock-leveldb.workspace = true
+block-mesh.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "load"
+harness = false

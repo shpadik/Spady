@@ -1,0 +1,31 @@
+[package]
+name = "spady"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Spady client: loads a Bedrock world and renders its mesh with wgpu"
+
+[dependencies]
+spady-world = { path = "../spady-world" }
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+
+# `cargo-apk` links the `android_main` entry point from a cdylib; the rlib keeps
+# the desktop binary and the unit tests using the same code.
+[lib]
+name = "spady"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "spady"
+path = "src/main.rs"
+
+[package.metadata.android]
+package = "com.spady.client"
+apk_name = "spady"
+target_sdk_version = 33
+min_sdk_version = 26

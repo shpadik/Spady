@@ -1,0 +1,26 @@
+[workspace]
+members = ["crates/spady", "crates/spady-world"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Pure-Rust LevelDB reader; default features pull in tokio for async wrappers,
+# which Spady does not use. zlib and snappy are required to read Mojang tables.
+bedrock-leveldb = { version = "0.3", default-features = false, features = [
+    "zlib",
+    "snappy",
+] }
+criterion = { version = "0.5", features = ["html_reports"] }
+# Greedy quad meshing for voxel grids; pure Rust and renderer-agnostic.
+block-mesh = "0.2"
+# Vector math for mesh positions and normals.
+glam = { version = "0.30", features = ["bytemuck"] }
+# GPU API, window creation, and the async plumbing to drive wgpu.
+wgpu = "30.0"
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }

@@ -1,0 +1,63 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  apk:
+    name: Build aarch64 APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with the Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Install Android platform and build tools
+        run: |
+          yes | sdkmanager --install "platforms;android-33" "build-tools;33.0.2" > /dev/null
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
+
+      - name: Install cargo-apk
+        # Pinned: cargo-apk 0.10 moved to a nested `android_manifest` schema and
+        # silently ignores this crate's `package` / `target_sdk_version` /
+        # `min_sdk_version` keys, shipping an APK named after the crate with
+        # target SDK 30. The 0.9 line reads the schema in crates/spady/Cargo.toml.
+        run: cargo install cargo-apk --version 0.9.7 --locked
+
+      - name: Build APK
+        working-directory: crates/spady
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo apk build --target aarch64-linux-android --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: spady-apk
+          path: |
+            target/aarch64-linux-android/release/apk/*.apk
+            target/release/apk/*.apk
+          if-no-files-found: error
