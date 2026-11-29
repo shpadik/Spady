@@ -67,7 +67,7 @@ impl ApplicationHandler for App {
                         window
                     }
                     Err(error) => {
-                        eprintln!("failed to create a window: {error}");
+                        log::error!("failed to create a window: {error}");
                         event_loop.exit();
                         return;
                     }
@@ -80,7 +80,7 @@ impl ApplicationHandler for App {
             None => match Renderer::new(Arc::clone(&window), &self.vertices, &self.indices) {
                 Ok(renderer) => self.renderer = Some(renderer),
                 Err(error) => {
-                    eprintln!("failed to start the renderer: {error}");
+                    log::error!("failed to start the renderer: {error}");
                     event_loop.exit();
                 }
             },
@@ -90,7 +90,7 @@ impl ApplicationHandler for App {
                 if let Err(error) = renderer.resume(&window) {
                     // Not fatal: a resume can race the window being laid out,
                     // and the next `resumed` or resize retries.
-                    eprintln!("failed to resume rendering: {error}");
+                    log::error!("failed to resume rendering: {error}");
                 }
             }
         }
@@ -127,7 +127,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if let Some(renderer) = &mut self.renderer {
                     if let Err(error) = renderer.render() {
-                        eprintln!("rendering stopped: {error}");
+                        log::error!("rendering stopped: {error}");
                         event_loop.exit();
                     }
                 }

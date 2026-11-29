@@ -204,7 +204,17 @@ impl Renderer {
         indices: &[u32],
     ) -> Result<Self, Box<dyn Error>> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::default();
+        // Vulkan is the fast path on Snapdragon and Mali, and GLES is the
+        // fallback for devices whose Vulkan driver is missing or rejected. Both
+        // are requested explicitly so a driver that fails to initialise leaves
+        // the other backend to try instead of ending adapter selection.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            // Everything else stays at the instance defaults, including the
+            // absent display handle: the surface takes its display from the
+            // window it is created for.
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         // Adapter selection needs a surface that can present to this window, but
         // this one only lives until the format is known; the long-lived surface
         // is created in `resume`.
@@ -216,7 +226,7 @@ impl Renderer {
             ..Default::default()
         }))?;
         let info = adapter.get_info();
-        println!("GPU: {} ({:?})", info.name, info.backend);
+        log::info!("GPU: {} ({:?})", info.name, info.backend);
 
         let format = probe
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))

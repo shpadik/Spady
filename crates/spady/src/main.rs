@@ -10,20 +10,17 @@ use std::process::ExitCode;
 use winit::event_loop::EventLoop;
 
 fn main() -> ExitCode {
+    spady::init_logging();
+
     let Some(path) = env::args_os().nth(1).map(PathBuf::from) else {
         eprintln!("usage: spady <world-path>");
         return ExitCode::from(2);
     };
 
     // Load before creating the event loop so a bad path reports the load error
-    // rather than whatever the platform says about a missing display.
-    let scene = match spady::prepare(&path) {
-        Ok(scene) => scene,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // rather than whatever the platform says about a missing display. A load
+    // failure is logged and yields an empty scene rather than an early exit.
+    let scene = spady::prepare(&path);
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,

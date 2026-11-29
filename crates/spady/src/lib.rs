@@ -9,6 +9,7 @@
 pub mod render;
 
 mod app;
+mod logging;
 
 use std::path::Path;
 
@@ -24,6 +25,18 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// A scene with no geometry, used when the world cannot be loaded.
+    ///
+    /// The renderer draws an empty index range, so the app still opens and
+    /// shows the clear colour instead of failing to start.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
     /// Vertices in the scene.
     #[must_use]
     pub fn vertex_count(&self) -> usize {
@@ -37,16 +50,39 @@ impl Scene {
     }
 }
 
+/// Installs the logger and panic hook for this process.
+///
+/// Call this first from every entry point: on Android it is what makes `log`
+/// records and panic messages appear in logcat (tag `Spady`), and on the
+/// desktop it sends them to stderr.
+pub fn init_logging() {
+    logging::init();
+}
+
 /// Loads, meshes, and flattens the world at `path` into upload-ready geometry.
 ///
-/// # Errors
-///
-/// Returns a message naming the path when the world cannot be loaded. The
+/// A world that cannot be read is logged rather than returned as an error, and
+/// the result is [`Scene::empty`]. Android has no way to show the user a load
+/// failure yet, and a missing world directory is the normal case there, so the
+/// app must still reach its render loop instead of exiting at startup. The
 /// database is only ever opened read-only.
-pub fn prepare(path: &Path) -> Result<Scene, String> {
+#[must_use]
+pub fn prepare(path: &Path) -> Scene {
+    match load_scene(path) {
+        Ok(scene) => scene,
+        Err(error) => {
+            log::error!("{error}");
+            log::warn!("continuing with an empty scene; nothing will be drawn");
+            Scene::empty()
+        }
+    }
+}
+
+/// The part of [`prepare`] that can fail.
+fn load_scene(path: &Path) -> Result<Scene, String> {
     let world =
         load_world(path).map_err(|error| format!("failed to load {}: {error}", path.display()))?;
-    println!(
+    log::info!(
         "Loaded {} subchunks ({} blocks, {} of {} layers) from {}",
         world.stats.subchunk_count,
         world.stats.decoded_blocks,
@@ -59,7 +95,7 @@ pub fn prepare(path: &Path) -> Result<Scene, String> {
     // The block grids are only needed to build the mesh; release them before the
     // window opens so memory is dominated by the vertex data.
     drop(world);
-    println!(
+    log::info!(
         "Meshed {} chunks: {} quads, {} triangles in {} ms",
         mesh.chunks.len(),
         mesh.quad_count,
@@ -69,7 +105,7 @@ pub fn prepare(path: &Path) -> Result<Scene, String> {
 
     let (vertices, indices) = app::flatten(&mesh);
     drop(mesh);
-    println!(
+    log::info!(
         "Uploading {} vertices and {} indices",
         vertices.len(),
         indices.len()
@@ -100,23 +136,32 @@ pub fn run(scene: Scene, event_loop: EventLoop<()>) -> Result<(), String> {
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
+    // First, so that everything below (including a panic in this function) is
+    // readable from logcat.
+    init_logging();
+    log::info!("android_main: starting Spady");
+
+    // The `AndroidApp` is not global state, so the event loop has to be told
+    // which activity it belongs to before it is built.
     let event_loop = match EventLoop::builder().with_android_app(app.clone()).build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
-            eprintln!("failed to create the event loop: {error}");
+            log::error!("failed to create the event loop: {error}");
             return;
         }
     };
 
     let path = android_world_path(&app);
-    println!("Loading world from {}", path.display());
-    match prepare(&path) {
-        Ok(scene) => {
-            if let Err(error) = run(scene, event_loop) {
-                eprintln!("{error}");
-            }
-        }
-        Err(error) => eprintln!("{error}"),
+    log::info!("Loading world from {}", path.display());
+    let scene = prepare(&path);
+    log::info!(
+        "Prepared {} vertices and {} indices",
+        scene.vertex_count(),
+        scene.index_count()
+    );
+
+    if let Err(error) = run(scene, event_loop) {
+        log::error!("{error}");
     }
 }
 

@@ -12,6 +12,12 @@ winit.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
+# Progress and error records; routed to logcat on Android by `src/logging.rs`.
+log = "0.4"
+
+# Only the Android build has a logcat to write to.
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
 
 # `cargo-apk` links the `android_main` entry point from a cdylib; the rlib keeps
 # the desktop binary and the unit tests using the same code.
