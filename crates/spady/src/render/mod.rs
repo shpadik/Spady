@@ -13,13 +13,13 @@
 //! refills, while the device, pipeline, and world buffers survive both, making
 //! a resume one surface configuration rather than a reload.
 //!
-//! # Camera
+//! # Geometry arrives later
 //!
-//! The camera is derived from the bounding box of the uploaded vertices: it sits
-//! above the centre of the world and looks down at 45 degrees, far enough back
-//! that the whole box fits inside the field of view. The world in Spady's test
-//! saves is several hundred blocks away from the origin, so a hardcoded position
-//! would frame empty sky.
+//! The renderer is created before the world has finished loading, so it starts
+//! with no vertex buffers and draws nothing but the clear colour. When the
+//! background loader hands the mesh over, [`Renderer::set_geometry`] uploads it
+//! into fresh buffers, and [`Renderer::set_view`] then takes the camera matrix
+//! that [`crate::player::Player`] rebuilds every frame.
 
 use std::error::Error;
 use std::mem::size_of;
@@ -33,23 +33,17 @@ use winit::window::Window;
 /// Depth buffer format; `Depth32Float` needs no feature request.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Sky colour, also used as the depth-clear frame colour.
+/// Sky colour, also the colour every frame is cleared to.
+///
+/// A flat dark grey, so the window has something to show while the world is
+/// still loading and so an unmapped block is not mistaken for a broken frame.
+/// The values are linear, which is a mid grey on an sRGB surface.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.05,
-    g: 0.07,
-    b: 0.10,
+    r: 0.08,
+    g: 0.08,
+    b: 0.09,
     a: 1.0,
 };
-
-/// Vertical field of view in degrees.
-const FIELD_OF_VIEW_DEGREES: f32 = 70.0;
-
-/// How far below the horizon the camera looks.
-const LOOK_DOWN_DEGREES: f32 = 45.0;
-
-/// Extra distance beyond the tightest fit, so the terrain is not edge to edge
-/// against the window border.
-const FRAMING_MARGIN: f32 = 1.15;
 
 /// Axis-aligned box that contains every uploaded vertex.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,62 +90,6 @@ impl WorldBounds {
     }
 }
 
-/// A fixed camera framing one box of world space.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Camera {
-    eye: Vec3,
-    direction: Vec3,
-    near: f32,
-    far: f32,
-}
-
-impl Camera {
-    /// Places the camera above the centre of `bounds`, looking down at
-    /// [`LOOK_DOWN_DEGREES`] and back far enough for the whole box to fit in the
-    /// view frustum for a window of `size`.
-    fn framing(bounds: &WorldBounds, size: PhysicalSize<u32>) -> Self {
-        let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
-        let half_vertical = 0.5 * FIELD_OF_VIEW_DEGREES.to_radians();
-        let half_horizontal = (half_vertical.tan() * aspect).atan();
-        // The enclosing sphere has to fit in the narrower of the two angles,
-        // otherwise the box is cropped along the wider axis.
-        let half_angle = half_vertical.min(half_horizontal);
-
-        let radius = bounds.radius().max(1.0);
-        let distance = radius / half_angle.sin() * FRAMING_MARGIN;
-
-        // From the +Z side and pitched down, i.e. `sin`/`cos` of the look-down
-        // angle with the horizontal component on -Z.
-        let pitch = LOOK_DOWN_DEGREES.to_radians();
-        let direction = Vec3::new(0.0, -pitch.sin(), -pitch.cos());
-        let eye = bounds.center() - direction * distance;
-
-        Self {
-            eye,
-            direction,
-            // Nothing is nearer than `distance - radius`; starting the depth
-            // range halfway there keeps precision without clipping terrain.
-            near: ((distance - radius) * 0.5).max(0.1),
-            far: distance + radius * 2.0 + 64.0,
-        }
-    }
-
-    /// View-projection matrix for a window of `size`.
-    fn view_projection(&self, size: PhysicalSize<u32>) -> Mat4 {
-        let aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
-        let view = Mat4::look_to_rh(self.eye, self.direction, Vec3::Y);
-        // `perspective_rh` maps depth to wgpu's 0..1 clip range, unlike the
-        // OpenGL variant which expects -1..1.
-        let projection = Mat4::perspective_rh(
-            FIELD_OF_VIEW_DEGREES.to_radians(),
-            aspect,
-            self.near,
-            self.far,
-        );
-        projection * view
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CameraUniform {
@@ -159,9 +97,9 @@ struct CameraUniform {
 }
 
 impl CameraUniform {
-    fn new(camera: &Camera, size: PhysicalSize<u32>) -> Self {
+    fn from_view_projection(view_proj: Mat4) -> Self {
         Self {
-            view_proj: camera.view_projection(size).to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
         }
     }
 }
@@ -174,6 +112,13 @@ struct SurfaceState {
     depth_view: wgpu::TextureView,
 }
 
+/// World geometry living in GPU buffers.
+struct Geometry {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
 /// Everything needed to draw the world into one window surface.
 pub struct Renderer {
     instance: wgpu::Instance,
@@ -181,28 +126,25 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
+    /// `None` until the world finishes loading; the frame is then sky only.
+    geometry: Option<Geometry>,
     camera_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    bounds: WorldBounds,
     surface: Option<SurfaceState>,
 }
 
 impl Renderer {
-    /// Creates the instance, device, pipeline, and buffers for `window`,
-    /// uploading `vertices` and `indices` once, and configures the surface.
+    /// Creates the instance, device, pipeline, and camera buffer for `window`,
+    /// and configures the surface.
+    ///
+    /// No geometry is uploaded here: the world is still loading on a background
+    /// thread, and arrives later through [`Self::set_geometry`].
     ///
     /// # Errors
     ///
     /// Returns an error if the window cannot provide a surface, no adapter can
     /// present to it, or the device cannot be created.
-    pub fn new(
-        window: Arc<Window>,
-        vertices: &[MeshVertex],
-        indices: &[u32],
-    ) -> Result<Self, Box<dyn Error>> {
+    pub fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
         let size = window.inner_size();
         // Vulkan is the fast path on Snapdragon and Mali, and GLES is the
         // fallback for devices whose Vulkan driver is missing or rejected. Both
@@ -342,55 +284,22 @@ impl Renderer {
             cache: None,
         });
 
-        // `create_buffer_init` rejects empty contents, so a world with no
-        // geometry gets one padding element and a draw range of zero.
-        let vertex_bytes: &[u8] = if vertices.is_empty() {
-            &[0_u8; 32]
-        } else {
-            bytemuck::cast_slice(vertices)
-        };
-        let index_bytes: &[u8] = if indices.is_empty() {
-            &[0_u8; 4]
-        } else {
-            bytemuck::cast_slice(indices)
-        };
-        let vertex_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("world vertices"),
-                contents: vertex_bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            },
-        );
-        let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            &device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("world indices"),
-                contents: index_bytes,
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
-
         let mut renderer = Self {
             instance,
             adapter,
             device,
             queue,
             pipeline,
-            vertex_buffer,
-            index_buffer,
-            index_count: indices.len() as u32,
+            geometry: None,
             camera_buffer,
             bind_group,
-            bounds: WorldBounds::of(vertices),
             surface: None,
         };
         renderer.resume(&window)?;
         Ok(renderer)
     }
 
-    /// Creates (or recreates) the window surface, its depth buffer, and the
-    /// camera for the current window size.
+    /// Creates (or recreates) the window surface and its depth buffer.
     ///
     /// Called from `resumed`, because Android only hands out a valid native
     /// window then. Any surface from a previous session is dropped first.
@@ -418,7 +327,6 @@ impl Renderer {
         surface.configure(&self.device, &config);
         let depth_view = create_depth_view(&self.device, &config);
 
-        self.write_camera(size);
         self.surface = Some(SurfaceState {
             surface,
             config,
@@ -453,14 +361,62 @@ impl Renderer {
             state.surface.configure(&self.device, &state.config);
             state.depth_view = create_depth_view(&self.device, &state.config);
         }
-        self.write_camera(size);
     }
 
-    /// Rebuilds the camera for `size` and uploads it.
-    fn write_camera(&mut self, size: PhysicalSize<u32>) {
-        let uniform = CameraUniform::new(&Camera::framing(&self.bounds, size), size);
-        self.queue
-            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+    /// Uploads `vertices` and `indices`, replacing any previous geometry.
+    ///
+    /// Called once, when the background loader hands the meshed world over.
+    /// `create_buffer_init` rejects empty contents, so a world with no geometry
+    /// gets one padding element and a draw range of zero.
+    pub fn set_geometry(&mut self, vertices: &[MeshVertex], indices: &[u32]) {
+        let vertex_bytes: &[u8] = if vertices.is_empty() {
+            &[0_u8; 32]
+        } else {
+            bytemuck::cast_slice(vertices)
+        };
+        let index_bytes: &[u8] = if indices.is_empty() {
+            &[0_u8; 4]
+        } else {
+            bytemuck::cast_slice(indices)
+        };
+        let vertex_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("world vertices"),
+                contents: vertex_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            },
+        );
+        let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("world indices"),
+                contents: index_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
+        log::info!(
+            "Uploaded {} vertices and {} indices to the GPU",
+            vertices.len(),
+            indices.len()
+        );
+        self.geometry = Some(Geometry {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+        });
+    }
+
+    /// Uploads the view-projection matrix for the frame about to be drawn.
+    ///
+    /// The app calls this every frame, because the player moves and turns
+    /// continuously rather than per input event.
+    pub fn set_view(&mut self, view_proj: Mat4) {
+        self.queue.write_buffer(
+            &self.camera_buffer,
+            0,
+            bytemuck::bytes_of(&CameraUniform::from_view_projection(view_proj)),
+        );
     }
 
     /// Draws one frame, or does nothing when the surface is suspended.
@@ -525,9 +481,13 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            // Before the world arrives there is nothing to bind; the pass still
+            // clears the colour and depth targets, which is the sky.
+            if let Some(geometry) = &self.geometry {
+                pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
+                pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..geometry.index_count, 0, 0..1);
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
@@ -571,33 +531,8 @@ mod tests {
         }
     }
 
-    /// The eight corners of a box, in any order.
-    fn corners(bounds: &WorldBounds) -> [Vec3; 8] {
-        let mut corners = [Vec3::ZERO; 8];
-        for (index, corner) in corners.iter_mut().enumerate() {
-            *corner = Vec3::new(
-                if index & 1 == 0 {
-                    bounds.min.x
-                } else {
-                    bounds.max.x
-                },
-                if index & 2 == 0 {
-                    bounds.min.y
-                } else {
-                    bounds.max.y
-                },
-                if index & 4 == 0 {
-                    bounds.min.z
-                } else {
-                    bounds.max.z
-                },
-            );
-        }
-        corners
-    }
-
-    /// The sample world spans this far from the origin; a fixed camera at
-    /// `(0, 100, 0)` sees none of it.
+    /// The sample world spans this far from the origin, so a spawn at the
+    /// origin would sit in empty space next to it.
     fn sample_bounds() -> WorldBounds {
         WorldBounds::of(&[
             vertex(Vec3::new(240.0, 60.0, 720.0)),
@@ -655,74 +590,5 @@ mod tests {
         assert_eq!(bounds, WorldBounds::EMPTY);
         assert_eq!(bounds.center(), Vec3::ZERO);
         assert_eq!(bounds.radius(), 0.0);
-        // A degenerate box still yields a finite camera rather than NaNs.
-        let camera = Camera::framing(&bounds, PhysicalSize::new(1280, 720));
-        assert!(camera.eye.is_finite() && camera.far > camera.near);
-    }
-
-    #[test]
-    fn camera_sits_above_the_centre_and_looks_down_45_degrees() {
-        let bounds = sample_bounds();
-        let camera = Camera::framing(&bounds, PhysicalSize::new(1280, 720));
-        let to_eye = camera.eye - bounds.center();
-
-        // Above the world's centre, on the +Z side.
-        assert!(to_eye.y > 0.0, "camera is not elevated: {to_eye:?}");
-        assert!(to_eye.z > 0.0, "camera is not on the +Z side: {to_eye:?}");
-        // Equal rise and run across the vertical plane => 45 degrees.
-        assert!(
-            (to_eye.y - to_eye.z).abs() < 1e-3,
-            "camera is not 45 degrees above: {to_eye:?}"
-        );
-        // X is centred so the view is straight on the Z axis.
-        assert!(to_eye.x.abs() < 1e-6);
-
-        // The distance is enough for the sphere radius at the framing angle.
-        let half_angle = 0.5 * FIELD_OF_VIEW_DEGREES.to_radians();
-        assert!(to_eye.length() >= bounds.radius() / half_angle.sin());
-    }
-
-    #[test]
-    fn the_whole_world_fits_in_the_view_frustum() {
-        let bounds = sample_bounds();
-        let size = PhysicalSize::new(1280, 720);
-        let camera = Camera::framing(&bounds, size);
-        let uniform = CameraUniform::new(&camera, size);
-        let view_proj = Mat4::from_cols_array_2d(&uniform.view_proj);
-
-        for corner in corners(&bounds) {
-            let clip = view_proj * corner.extend(1.0);
-            assert!(clip.w > 0.0, "corner {corner:?} is behind the camera");
-            let ndc = clip.truncate() / clip.w;
-            assert!(
-                ndc.abs().cmple(Vec3::splat(1.0)).all(),
-                "corner {corner:?} projects to {ndc:?}, outside the frame"
-            );
-            assert!(
-                (0.0..=1.0).contains(&ndc.z),
-                "corner {corner:?} has depth {} outside wgpu's 0..1 range",
-                ndc.z
-            );
-        }
-
-        // The centre of the world is what the camera is aimed at.
-        let clip = view_proj * bounds.center().extend(1.0);
-        let ndc = clip.truncate() / clip.w;
-        assert!(ndc.x.abs() < 1e-4 && ndc.y.abs() < 1e-4, "{ndc:?}");
-    }
-
-    #[test]
-    fn a_tall_window_still_frames_the_world() {
-        // The horizontal half-angle is the narrow one here, so this checks the
-        // fit is not derived from the vertical field of view alone.
-        let bounds = sample_bounds();
-        let size = PhysicalSize::new(720, 1600);
-        let camera = Camera::framing(&bounds, size);
-        let view_proj = camera.view_projection(size);
-        for corner in corners(&bounds) {
-            let clip = view_proj * corner.extend(1.0);
-            let ndc = clip.truncate() / clip.w;
-            assert!(ndc.abs().cmple(Vec3::splat(1.0)).all(), "{ndc:?}");
-        }
     }
 }

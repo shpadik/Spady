@@ -17,10 +17,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    // Load before creating the event loop so a bad path reports the load error
-    // rather than whatever the platform says about a missing display. A load
-    // failure is logged and yields an empty scene rather than an early exit.
-    let scene = spady::prepare(&path);
+    // The world is decoded and meshed on a background thread, so the window opens
+    // straight away and draws the sky while that happens. A load failure is
+    // logged and leaves the app showing the sky rather than exiting.
+    let world = spady::spawn_load(vec![path]);
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
@@ -29,7 +29,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match spady::run(scene, event_loop) {
+    match spady::run(world, event_loop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

@@ -1,11 +1,16 @@
 //! Spady client, split into a library so the desktop binary and the Android
 //! `android_main` entry point share one app loop.
 //!
-//! Loading is separate from running ([`prepare`] then [`run`]) because the
-//! desktop binary reports a world load failure without ever creating an event
-//! loop, and because Android has to build its event loop from the
-//! [`AndroidApp`] the platform hands to `android_main`.
+//! # Loading off the main thread
+//!
+//! Decoding a Bedrock world and meshing it takes 1.5 s for a small world and
+//! over 20 s for a large one. Doing that before the event loop starts leaves the
+//! app on a blank screen for the whole time, which on Android looks like a hang.
+//! So [`spawn_load`] does the work on a background thread and hands the finished
+//! [`WorldMesh`] back over a channel, while [`run`] starts the event loop
+//! immediately and draws the sky until the mesh arrives.
 
+pub mod player;
 pub mod render;
 
 mod app;
@@ -14,43 +19,13 @@ mod logging;
 use std::path::Path;
 #[cfg(target_os = "android")]
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
-use spady_world::{load_world, mesh_world, MeshVertex};
+use spady_world::{load_world, mesh_world, WorldMesh};
 use winit::event_loop::EventLoop;
 
 use app::App;
-
-/// World geometry ready for upload.
-pub struct Scene {
-    vertices: Vec<MeshVertex>,
-    indices: Vec<u32>,
-}
-
-impl Scene {
-    /// A scene with no geometry, used when the world cannot be loaded.
-    ///
-    /// The renderer draws an empty index range, so the app still opens and
-    /// shows the clear colour instead of failing to start.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            vertices: Vec::new(),
-            indices: Vec::new(),
-        }
-    }
-
-    /// Vertices in the scene.
-    #[must_use]
-    pub fn vertex_count(&self) -> usize {
-        self.vertices.len()
-    }
-
-    /// Indices in the scene.
-    #[must_use]
-    pub fn index_count(&self) -> usize {
-        self.indices.len()
-    }
-}
 
 /// Installs the logger and panic hook for this process.
 ///
@@ -61,37 +36,48 @@ pub fn init_logging() {
     logging::init();
 }
 
-/// Loads, meshes, and flattens the world at `path` into upload-ready geometry.
+/// Loads and meshes the first world that succeeds, on a background thread.
 ///
-/// A world that cannot be read is logged rather than returned as an error, and
-/// the result is [`Scene::empty`]. Android has no way to show the user a load
-/// failure yet, and a missing world directory is the normal case there, so the
-/// app must still reach its render loop instead of exiting at startup. The
-/// database is only ever opened read-only.
+/// Returns immediately. The receiver yields exactly one message: the mesh, or
+/// the last error when every candidate failed. Candidates are tried in order and
+/// each attempt is logged, so an unreachable path (common on Android, where the
+/// external app directory is not always mounted) does not hide a world that is
+/// reachable another way.
 #[must_use]
-pub fn prepare(path: &Path) -> Scene {
-    prepare_any(std::slice::from_ref(&path))
+pub fn spawn_load<P>(candidates: Vec<P>) -> Receiver<Result<WorldMesh, String>>
+where
+    P: AsRef<Path> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    if let Err(error) = thread::Builder::new()
+        .name("world-loader".to_string())
+        .spawn(move || {
+            // A send error means the app stopped listening, i.e. the window was
+            // closed while the world was still loading. Nothing left to do.
+            let _ = sender.send(load_candidates(&candidates));
+        })
+    {
+        // Not fatal: the receiver is then dropped with the sender, which the app
+        // reports as a loader that ended without sending a mesh.
+        log::error!("failed to start the world loader thread: {error}");
+    }
+    receiver
 }
 
-/// Loads the first world that succeeds, trying `candidates` in order.
+/// Tries every candidate in order and returns the first world that loads.
 ///
-/// Each path is logged and attempted until one loads, so a single unreachable
-/// path does not hide a world that is reachable another way. This matters on
-/// Android, where the external app directory can be missing or unreadable while
-/// the same files are still reachable through a different mount of the same
-/// storage.
+/// # Errors
 ///
-/// Failures are logged and the next candidate is used; if all of them fail the
-/// result is [`Scene::empty`] so the app still reaches its render loop.
-#[must_use]
-pub fn prepare_any<P: AsRef<Path>>(candidates: &[P]) -> Scene {
+/// Returns the last load error once every candidate has failed.
+fn load_candidates<P: AsRef<Path>>(candidates: &[P]) -> Result<WorldMesh, String> {
+    let mut last_error = "no world path candidates were provided".to_string();
     for (attempt, candidate) in candidates.iter().enumerate() {
         let path = candidate.as_ref();
         if attempt > 0 {
             log::info!("Trying fallback world path: {}", path.display());
         }
-        match load_scene(path) {
-            Ok(scene) => {
+        match load_and_mesh(path) {
+            Ok(mesh) => {
                 if attempt > 0 {
                     log::info!(
                         "Using fallback world path {} (candidate {} of {})",
@@ -100,20 +86,26 @@ pub fn prepare_any<P: AsRef<Path>>(candidates: &[P]) -> Scene {
                         candidates.len()
                     );
                 }
-                return scene;
+                return Ok(mesh);
             }
-            Err(error) => log::error!("{error}"),
+            Err(error) => {
+                log::error!("{error}");
+                last_error = error;
+            }
         }
     }
-    log::warn!(
-        "no world loaded from any of {} candidate paths; continuing with an empty scene; nothing will be drawn",
-        candidates.len()
-    );
-    Scene::empty()
+    Err(last_error)
 }
 
-/// The part of [`prepare`] and [`prepare_any`] that can fail.
-fn load_scene(path: &Path) -> Result<Scene, String> {
+/// Loads and meshes one world.
+///
+/// The block grids are dropped as soon as the mesh exists, so the memory that
+/// survives the load is the vertex data alone.
+///
+/// # Errors
+///
+/// Returns a message when the world cannot be read.
+fn load_and_mesh(path: &Path) -> Result<WorldMesh, String> {
     log::info!("Looking for world at: {:?}", path);
     let world =
         load_world(path).map_err(|error| format!("failed to load {}: {error}", path.display()))?;
@@ -137,24 +129,22 @@ fn load_scene(path: &Path) -> Result<Scene, String> {
         mesh.triangle_count,
         mesh.mesh_ms
     );
-
-    let (vertices, indices) = app::flatten(&mesh);
-    drop(mesh);
-    log::info!(
-        "Uploading {} vertices and {} indices",
-        vertices.len(),
-        indices.len()
-    );
-    Ok(Scene { vertices, indices })
+    Ok(mesh)
 }
 
 /// Runs the app on `event_loop` until the window is closed.
 ///
+/// `world` is polled from the event loop, so the window opens and draws before
+/// the mesh exists.
+///
 /// # Errors
 ///
 /// Returns a message when the event loop cannot be run.
-pub fn run(scene: Scene, event_loop: EventLoop<()>) -> Result<(), String> {
-    let mut app = App::new(scene.vertices, scene.indices);
+pub fn run(
+    world: Receiver<Result<WorldMesh, String>>,
+    event_loop: EventLoop<()>,
+) -> Result<(), String> {
+    let mut app = App::new(world);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("event loop failed: {error}"))
@@ -186,16 +176,13 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }
     };
 
+    // Started before the event loop runs so the decode happens while the first
+    // frames are already drawing the sky.
     let candidates = android_world_path(&app);
     log::info!("World candidates: {candidates:?}");
-    let scene = prepare_any(&candidates);
-    log::info!(
-        "Prepared {} vertices and {} indices",
-        scene.vertex_count(),
-        scene.index_count()
-    );
+    let world = spawn_load(candidates);
 
-    if let Err(error) = run(scene, event_loop) {
+    if let Err(error) = run(world, event_loop) {
         log::error!("{error}");
     }
 }
@@ -212,8 +199,7 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
 #[cfg(target_os = "android")]
 fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> Vec<PathBuf> {
     /// The world folder on the standard external storage mount.
-    const EXTERNAL_WORLD: &str =
-        "/storage/emulated/0/Android/data/com.spady.client/files/world";
+    const EXTERNAL_WORLD: &str = "/storage/emulated/0/Android/data/com.spady.client/files/world";
 
     fn push_unique(candidates: &mut Vec<PathBuf>, path: PathBuf) {
         if !candidates.contains(&path) {
@@ -232,6 +218,9 @@ fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> V
     push_unique(&mut candidates, PathBuf::from(EXTERNAL_WORLD));
     // A world folder can sit one level deeper when the storage holds several;
     // Minecraft itself uses that layout for the same reason.
-    push_unique(&mut candidates, PathBuf::from(EXTERNAL_WORLD).join("PQc8u0qqLE0="));
+    push_unique(
+        &mut candidates,
+        PathBuf::from(EXTERNAL_WORLD).join("PQc8u0qqLE0="),
+    );
     candidates
 }
