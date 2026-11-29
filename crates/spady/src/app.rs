@@ -164,6 +164,10 @@ pub(crate) struct App {
     last_frame: Instant,
     /// Smoothed frames per second, for the corner counter.
     fps: f32,
+    /// Position of the player before the tick loop started this frame.
+    previous_position: Vec3,
+    /// Rotation (yaw, pitch) of the player before the tick loop.
+    previous_rotation: Vec2,
 }
 
 impl App {
@@ -184,6 +188,8 @@ impl App {
             jump_requested: false,
             last_frame: Instant::now(),
             fps: 0.0,
+            previous_position: PLACEHOLDER_POSITION,
+            previous_rotation: Vec2::ZERO,
         }
     }
 
@@ -561,10 +567,40 @@ impl ApplicationHandler for App {
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
-        self.poll_world();
-        self.advance(dt.min(MAX_FRAME_SECONDS));
+        // Save pre-tick state for interpolation.
+        let prev_pos = self.player.position;
+        let prev_rot = glam::Vec2::new(self.player.yaw, self.player.pitch);
 
-        // Smoothed so the number is readable rather than flickering every frame.
+        // ---- movement input this frame ---------------------------------
+        let (forward, strafe) = self.movement_input();
+        let input = Vec2::new(strafe, forward);
+        let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
+
+        // ---- run whole ticks (max 4 per frame) ------------------------
+        let mut ticks = 0;
+        let mut accumulator = self.accumulator;
+
+        while accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
+            accumulator -= TICK_SECONDS;
+            let jump = std::mem::take(&mut self.jump_requested);
+            self.body
+                .tick(&self.player, input, jump, sprinting, &self.collision);
+            ticks += 1;
+        }
+        self.accumulator = accumulator;
+
+        // ---- interpolate camera between pre-tick and post-tick ------------
+        let alpha = if ticks > 0 {
+            accumulator / TICK_SECONDS
+        } else {
+            (dt % TICK_SECONDS) / TICK_SECONDS
+        };
+        let interp_pos = prev_pos.lerp(self.player.position, alpha);
+        self.player.position = interp_pos;
+        self.player.yaw = prev_rot.x + (self.player.yaw - prev_rot.x) * alpha;
+        self.player.pitch = prev_rot.y + (self.player.pitch - prev_rot.y) * alpha;
+
+        // ---- smoothed FPS ------------------------------------------------
         let instant = if dt > 0.0 { 1.0 / dt } else { 0.0 };
         self.fps = if self.fps == 0.0 {
             instant
@@ -575,9 +611,7 @@ impl ApplicationHandler for App {
             renderer.set_fps(self.fps);
         }
 
-        // Redraw continuously: the physics ran above, so a frame is the only
-        // thing that makes the new position visible. While suspended there is no
-        // surface, so asking for frames would be wasted.
+        // ---- always request redraw so surface presents at monitor rate ----
         if self.renderer.as_ref().is_some_and(Renderer::is_ready) {
             if let Some(window) = &self.window {
                 window.request_redraw();
