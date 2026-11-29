@@ -63,13 +63,15 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
-        run: cargo apk build --target aarch64-linux-android --release
+        # No `--release`: cargo-apk requires an explicitly configured keystore
+        # for any profile other than `dev`, so a release build fails at the very
+        # end with "Configure a release keystore". The dev profile generates a
+        # debug.keystore itself and still emits a runnable APK.
+        run: cargo apk build --target aarch64-linux-android
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: spady-apk
-          path: |
-            target/aarch64-linux-android/release/apk/*.apk
-            target/release/apk/*.apk
+          path: target/**/apk/*.apk
           if-no-files-found: error
