@@ -65,7 +65,12 @@ jobs:
         # for any profile other than `dev`, so a release build fails at the very
         # end with "Configure a release keystore". The dev profile generates a
         # debug.keystore itself and still emits a runnable APK.
-        run: cargo apk build --target aarch64-linux-android
+        #
+        # `--lib` is required: cargo-apk 0.10 builds every target it finds, and
+        # this package also has a desktop `[[bin]]`. It looks for a cdylib for
+        # each target, so the bin makes it panic with "Bin is not compatible
+        # with Cdylib". The Android app is the cdylib, so build only that.
+        run: cargo apk build --lib --target aarch64-linux-android
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
