@@ -34,9 +34,16 @@ path = "src/main.rs"
 package = "com.spady.client"
 apk_name = "spady"
 
-# cargo-apk 0.9.x flattens the manifest struct into `metadata.android`, so the
-# SDK versions belong in a nested `sdk` table. At the root they are ignored and
-# cargo-apk falls back to target SDK 30.
+# cargo-apk 0.10.x reads application attributes from a nested `application`
+# table. Keeping native libraries extractable avoids the installer requiring
+# the `.so` to be page-aligned inside the APK; cargo-apk's zipalign does not
+# page-align shared objects, which makes the APK fail to install with
+# "Failed to extract native libraries" on modern Android.
+[package.metadata.android.application]
+extract_native_libs = true
+
+# The SDK versions belong in a nested `sdk` table; cargo-apk falls back to
+# target SDK 30 when they are placed at the root.
 [package.metadata.android.sdk]
 target_sdk_version = 33
 min_sdk_version = 26

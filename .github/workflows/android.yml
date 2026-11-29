@@ -52,11 +52,9 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Install cargo-apk
-        # Pinned: cargo-apk 0.10 moved to a nested `android_manifest` schema and
-        # silently ignores this crate's `package` / `target_sdk_version` /
-        # `min_sdk_version` keys, shipping an APK named after the crate with
-        # target SDK 30. The 0.9 line reads the schema in crates/spady/Cargo.toml.
-        run: cargo install cargo-apk --version 0.9.7 --locked
+        # 0.10 supports `extract_native_libs`, which keeps the APK installable
+        # on devices that reject cargo-apk's non-page-aligned shared libraries.
+        run: cargo install cargo-apk --version 0.10.0 --locked
 
       - name: Build APK
         working-directory: crates/spady
