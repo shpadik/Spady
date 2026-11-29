@@ -52,7 +52,7 @@ use crate::LoadedWorld;
 /// A frame can be arbitrarily late (a stall, a backgrounded app, a slow first
 /// frame); without a cap the app would try to catch up with dozens of ticks and
 /// stall again.
-const MAX_FRAME_SECONDS: f32 = 0.1;
+const MAX_FRAME_SECONDS: f32 = 1.0;
 
 /// Most physics ticks a single frame may run.
 ///

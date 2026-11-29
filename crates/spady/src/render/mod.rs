@@ -342,6 +342,7 @@ impl Renderer {
         // the driver has it, so the frame rate is not pinned to the display's
         // refresh. wgpu falls back to fifo when neither is available.
         config.present_mode = wgpu::PresentMode::AutoNoVsync;
+        log::info!("present_mode = {:?}", config.present_mode);
         surface.configure(&self.device, &config);
         let depth_view = create_depth_view(&self.device, &config);
 
