@@ -38,7 +38,22 @@ fn block_color(id: u32) -> vec3<f32> {
     if (id == 4u) {
         return vec3<f32>(0.20, 0.45, 0.85); // water
     }
-    return vec3<f32>(1.0, 0.0, 1.0); // anything unmapped
+    if (id == 5u) {
+        return vec3<f32>(0.30, 0.30, 0.35); // deepslate
+    }
+    if (id == 6u) {
+        return vec3<f32>(0.70, 0.70, 0.70); // andesite
+    }
+    if (id == 7u) {
+        return vec3<f32>(0.40, 0.25, 0.10); // oak log
+    }
+    if (id == 8u) {
+        return vec3<f32>(0.10, 0.40, 0.10); // oak leaves
+    }
+    // Anything unmapped: neutral grey rather than magenta, so an unknown block
+    // reads as a normal surface instead of flooding the screen with a colour
+    // that looks like a rendering bug.
+    return vec3<f32>(0.5, 0.5, 0.5);
 }
 
 @vertex

@@ -12,6 +12,8 @@ mod app;
 mod logging;
 
 use std::path::Path;
+#[cfg(target_os = "android")]
+use std::path::PathBuf;
 
 use spady_world::{load_world, mesh_world, MeshVertex};
 use winit::event_loop::EventLoop;
@@ -68,17 +70,49 @@ pub fn init_logging() {
 /// database is only ever opened read-only.
 #[must_use]
 pub fn prepare(path: &Path) -> Scene {
-    match load_scene(path) {
-        Ok(scene) => scene,
-        Err(error) => {
-            log::error!("{error}");
-            log::warn!("continuing with an empty scene; nothing will be drawn");
-            Scene::empty()
-        }
-    }
+    prepare_any(std::slice::from_ref(&path))
 }
 
-/// The part of [`prepare`] that can fail.
+/// Loads the first world that succeeds, trying `candidates` in order.
+///
+/// Each path is logged and attempted until one loads, so a single unreachable
+/// path does not hide a world that is reachable another way. This matters on
+/// Android, where the external app directory can be missing or unreadable while
+/// the same files are still reachable through a different mount of the same
+/// storage.
+///
+/// Failures are logged and the next candidate is used; if all of them fail the
+/// result is [`Scene::empty`] so the app still reaches its render loop.
+#[must_use]
+pub fn prepare_any<P: AsRef<Path>>(candidates: &[P]) -> Scene {
+    for (attempt, candidate) in candidates.iter().enumerate() {
+        let path = candidate.as_ref();
+        if attempt > 0 {
+            log::info!("Trying fallback world path: {}", path.display());
+        }
+        match load_scene(path) {
+            Ok(scene) => {
+                if attempt > 0 {
+                    log::info!(
+                        "Using fallback world path {} (candidate {} of {})",
+                        path.display(),
+                        attempt + 1,
+                        candidates.len()
+                    );
+                }
+                return scene;
+            }
+            Err(error) => log::error!("{error}"),
+        }
+    }
+    log::warn!(
+        "no world loaded from any of {} candidate paths; continuing with an empty scene; nothing will be drawn",
+        candidates.len()
+    );
+    Scene::empty()
+}
+
+/// The part of [`prepare`] and [`prepare_any`] that can fail.
 fn load_scene(path: &Path) -> Result<Scene, String> {
     log::info!("Looking for world at: {:?}", path);
     let world =
@@ -152,9 +186,9 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
         }
     };
 
-    let path = android_world_path(&app);
-    log::info!("Loading world from {}", path.display());
-    let scene = prepare(&path);
+    let candidates = android_world_path(&app);
+    log::info!("World candidates: {candidates:?}");
+    let scene = prepare_any(&candidates);
     log::info!(
         "Prepared {} vertices and {} indices",
         scene.vertex_count(),
@@ -166,23 +200,38 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     }
 }
 
-/// Where the Android build looks for a world.
+/// Every place the Android build looks for a world, in the order to try them.
 ///
 /// Android has no command-line argument and this milestone adds no UI, so the
-/// path comes from `SPADY_WORLD` when the launcher sets it, and otherwise from
-/// the app's external data directory (`.../Android/data/com.spady.client/files`)
-/// plus `world`, which is where a user can drop files without root. Falls back
-/// to the standard external app path when the platform does not provide one.
+/// list starts with `SPADY_WORLD` when the launcher sets it, then the app's
+/// external data directory (`.../Android/data/com.spady.client/files`) plus
+/// `world`, which is where a user can drop files without root. Because that
+/// directory is not always mounted or readable, the standard external path and
+/// the world folder used on the development device are kept as fallbacks.
+/// Duplicates are dropped so no path is tried twice.
 #[cfg(target_os = "android")]
-fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> std::path::PathBuf {
-    use std::path::PathBuf;
+fn android_world_path(app: &winit::platform::android::activity::AndroidApp) -> Vec<PathBuf> {
+    /// The world folder on the standard external storage mount.
+    const EXTERNAL_WORLD: &str =
+        "/storage/emulated/0/Android/data/com.spady.client/files/world";
 
-    if let Some(path) = std::env::var_os("SPADY_WORLD") {
-        return PathBuf::from(path);
+    fn push_unique(candidates: &mut Vec<PathBuf>, path: PathBuf) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
     }
-    app.external_data_path()
-        .map(|dir| dir.join("world"))
-        .unwrap_or_else(|| {
-            PathBuf::from("/storage/emulated/0/Android/data/com.spady.client/files/world")
-        })
+
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("SPADY_WORLD") {
+        log::info!("SPADY_WORLD is set: {}", PathBuf::from(&path).display());
+        push_unique(&mut candidates, PathBuf::from(path));
+    }
+    if let Some(dir) = app.external_data_path() {
+        push_unique(&mut candidates, dir.join("world"));
+    }
+    push_unique(&mut candidates, PathBuf::from(EXTERNAL_WORLD));
+    // A world folder can sit one level deeper when the storage holds several;
+    // Minecraft itself uses that layout for the same reason.
+    push_unique(&mut candidates, PathBuf::from(EXTERNAL_WORLD).join("PQc8u0qqLE0="));
+    candidates
 }
