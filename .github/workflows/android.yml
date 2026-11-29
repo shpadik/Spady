@@ -36,8 +36,20 @@ jobs:
 
       - name: Install Android platform and build tools
         run: |
-          yes | sdkmanager --install "platforms;android-33" "build-tools;33.0.2" > /dev/null
-          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          # sdkmanager ships in the runner's cmdline-tools but is not on PATH.
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT" -path '*/cmdline-tools/*/bin/sdkmanager' -type f 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          echo "Using $SDKMANAGER"
+          yes | "$SDKMANAGER" --install "platforms;android-33" "build-tools;33.0.2" > /dev/null || true
+          test -f "$SDK_ROOT/platforms/android-33/android.jar" || {
+            echo "::error::platform android-33 did not install"
+            exit 1
+          }
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Install cargo-apk
         # Pinned: cargo-apk 0.10 moved to a nested `android_manifest` schema and
