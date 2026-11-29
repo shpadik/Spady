@@ -164,19 +164,18 @@ pub(crate) struct App {
     last_frame: Instant,
     /// Smoothed frames per second, for the corner counter.
     fps: f32,
-    /// Position of the player before the tick loop started this frame.
+    /// Eye position from the previous physics tick, for interpolation.
     previous_position: Vec3,
-    /// Rotation (yaw, pitch) of the player before the tick loop.
-    previous_rotation: Vec2,
 }
 
 impl App {
     pub(crate) fn new(world: Receiver<Result<LoadedWorld, String>>) -> Self {
         let body = Body::new(PLACEHOLDER_POSITION);
+        let eye = body.eye_position();
         Self {
             world: Some(world),
             pending: None,
-            player: Player::new(body.eye_position()),
+            player: Player::new(eye),
             body,
             collision: Collision::default(),
             keys: KeyState::default(),
@@ -188,8 +187,7 @@ impl App {
             jump_requested: false,
             last_frame: Instant::now(),
             fps: 0.0,
-            previous_position: PLACEHOLDER_POSITION,
-            previous_rotation: Vec2::ZERO,
+            previous_position: eye,
         }
     }
 
@@ -255,6 +253,9 @@ impl App {
         self.body = Body::new(feet);
         self.accumulator = 0.0;
         self.player.position = self.body.eye_position();
+        // Both interpolation endpoints start at the spawn, so the first frame
+        // after loading does not blend in from the placeholder position.
+        self.previous_position = self.player.position;
         log::info!(
             "Spawned the player at {:?} (feet {:?}, world bounds {:?}..{:?})",
             self.player.position,
@@ -306,7 +307,7 @@ impl App {
     /// what keeps the tick rate exact when frames do not divide evenly into
     /// 50 ms.
     fn advance(&mut self, dt: f32) {
-        self.accumulator = (self.accumulator + dt).min(MAX_FRAME_SECONDS);
+        self.accumulator = (self.accumulator + dt).clamp(0.0, MAX_FRAME_SECONDS);
 
         let (forward, strafe) = self.movement_input();
         let input = Vec2::new(strafe, forward);
@@ -315,17 +316,23 @@ impl App {
         let mut ticks = 0;
         while self.accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
             self.accumulator -= TICK_SECONDS;
+            // Remember where the eyes were before this tick, so the camera can
+            // be drawn between the two tick states below.
+            self.previous_position = self.body.eye_position();
             let jump = std::mem::take(&mut self.jump_requested);
             self.body
                 .tick(&self.player, input, jump, sprinting, &self.collision);
             ticks += 1;
         }
 
-        if ticks > 0 {
-            // The camera rides the body, one eye height above its feet.
-            self.player.position = self.body.eye_position();
-            self.upload_camera();
-        }
+        // Physics only steps 20 times a second, but the screen draws far more
+        // often than that. Blend from the last tick's eye position towards the
+        // current one by the fraction of a tick already elapsed, so motion is
+        // smooth on any refresh rate while the simulation stays at 20 TPS.
+        // Looking is raw per-frame input and is deliberately not blended.
+        let alpha = (self.accumulator / TICK_SECONDS).clamp(0.0, 1.0);
+        self.player.position = self.previous_position.lerp(self.body.eye_position(), alpha);
+        self.upload_camera();
     }
 
     /// Writes the current view-projection for the window's size.
@@ -567,43 +574,10 @@ impl ApplicationHandler for App {
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
-        // Load the world if the loader has finished.
         self.poll_world();
+        self.advance(dt.min(MAX_FRAME_SECONDS));
 
-        // Save pre-tick state for interpolation.
-        let prev_pos = self.player.position;
-        let prev_rot = glam::Vec2::new(self.player.yaw, self.player.pitch);
-
-        // ---- movement input this frame ---------------------------------
-        let (forward, strafe) = self.movement_input();
-        let input = Vec2::new(strafe, forward);
-        let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
-
-        // ---- run whole ticks (max 4 per frame) ------------------------
-        let mut ticks = 0;
-        let mut accumulator = self.accumulator;
-
-        while accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
-            accumulator -= TICK_SECONDS;
-            let jump = std::mem::take(&mut self.jump_requested);
-            self.body
-                .tick(&self.player, input, jump, sprinting, &self.collision);
-            ticks += 1;
-        }
-        self.accumulator = accumulator;
-
-        // ---- interpolate camera between pre-tick and post-tick ------------
-        let alpha = if ticks > 0 {
-            accumulator / TICK_SECONDS
-        } else {
-            (dt % TICK_SECONDS) / TICK_SECONDS
-        };
-        let interp_pos = prev_pos.lerp(self.player.position, alpha);
-        self.player.position = interp_pos;
-        self.player.yaw = prev_rot.x + (self.player.yaw - prev_rot.x) * alpha;
-        self.player.pitch = prev_rot.y + (self.player.pitch - prev_rot.y) * alpha;
-
-        // ---- smoothed FPS ------------------------------------------------
+        // Smoothed so the number is readable rather than flickering every frame.
         let instant = if dt > 0.0 { 1.0 / dt } else { 0.0 };
         self.fps = if self.fps == 0.0 {
             instant
@@ -614,7 +588,9 @@ impl ApplicationHandler for App {
             renderer.set_fps(self.fps);
         }
 
-        // ---- always request redraw so surface presents at monitor rate ----
+        // Redraw continuously: physics ran above, and an uncapped present mode
+        // turns this into as many frames as the display will take. While
+        // suspended there is no surface, so asking for frames would be wasted.
         if self.renderer.as_ref().is_some_and(Renderer::is_ready) {
             if let Some(window) = &self.window {
                 window.request_redraw();
