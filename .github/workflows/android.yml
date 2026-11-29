@@ -61,6 +61,10 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
           ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          # NDK r27 still aligns ELF segments to 4 KB. Devices whose kernel uses
+          # 16 KB pages refuse to dlopen such a library, so align to the larger
+          # size; 16 KB alignment loads fine on 4 KB devices too.
+          RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
         # No `--release`: cargo-apk requires an explicitly configured keystore
         # for any profile other than `dev`, so a release build fails at the very
         # end with "Configure a release keystore". The dev profile generates a
