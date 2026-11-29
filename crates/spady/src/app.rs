@@ -567,6 +567,9 @@ impl ApplicationHandler for App {
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
+        // Load the world if the loader has finished.
+        self.poll_world();
+
         // Save pre-tick state for interpolation.
         let prev_pos = self.player.position;
         let prev_rot = glam::Vec2::new(self.player.yaw, self.player.pitch);
