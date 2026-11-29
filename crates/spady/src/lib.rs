@@ -10,6 +10,7 @@
 //! [`WorldMesh`] back over a channel, while [`run`] starts the event loop
 //! immediately and draws the sky until the mesh arrives.
 
+pub mod physics;
 pub mod player;
 pub mod render;
 
@@ -26,6 +27,20 @@ use spady_world::{load_world, mesh_world, WorldMesh};
 use winit::event_loop::EventLoop;
 
 use app::App;
+use physics::Collision;
+
+/// A world that finished loading: the geometry to draw and the blocks to walk
+/// on.
+///
+/// Both are produced on the loader thread, because building the collision grid
+/// walks the same block grids the mesher does; doing it here as well would mean
+/// keeping them alive on the main thread.
+pub struct LoadedWorld {
+    /// Flattenable render geometry.
+    pub mesh: WorldMesh,
+    /// Solid blocks, for movement.
+    pub collision: Collision,
+}
 
 /// Installs the logger and panic hook for this process.
 ///
@@ -44,7 +59,7 @@ pub fn init_logging() {
 /// external app directory is not always mounted) does not hide a world that is
 /// reachable another way.
 #[must_use]
-pub fn spawn_load<P>(candidates: Vec<P>) -> Receiver<Result<WorldMesh, String>>
+pub fn spawn_load<P>(candidates: Vec<P>) -> Receiver<Result<LoadedWorld, String>>
 where
     P: AsRef<Path> + Send + 'static,
 {
@@ -69,7 +84,7 @@ where
 /// # Errors
 ///
 /// Returns the last load error once every candidate has failed.
-fn load_candidates<P: AsRef<Path>>(candidates: &[P]) -> Result<WorldMesh, String> {
+fn load_candidates<P: AsRef<Path>>(candidates: &[P]) -> Result<LoadedWorld, String> {
     let mut last_error = "no world path candidates were provided".to_string();
     for (attempt, candidate) in candidates.iter().enumerate() {
         let path = candidate.as_ref();
@@ -105,7 +120,7 @@ fn load_candidates<P: AsRef<Path>>(candidates: &[P]) -> Result<WorldMesh, String
 /// # Errors
 ///
 /// Returns a message when the world cannot be read.
-fn load_and_mesh(path: &Path) -> Result<WorldMesh, String> {
+fn load_and_mesh(path: &Path) -> Result<LoadedWorld, String> {
     log::info!("Looking for world at: {:?}", path);
     let world =
         load_world(path).map_err(|error| format!("failed to load {}: {error}", path.display()))?;
@@ -119,8 +134,11 @@ fn load_and_mesh(path: &Path) -> Result<WorldMesh, String> {
     );
 
     let mesh = mesh_world(&world);
-    // The block grids are only needed to build the mesh; release them before the
-    // window opens so memory is dominated by the vertex data.
+    // Built from the same grids the mesher just walked, so it has to happen
+    // before they are dropped.
+    let collision = Collision::from_world(&world);
+    // The block grids are only needed to build the mesh and the collision grid;
+    // release them before the window opens so memory is dominated by geometry.
     drop(world);
     log::info!(
         "Meshed {} chunks: {} quads, {} triangles in {} ms",
@@ -129,7 +147,7 @@ fn load_and_mesh(path: &Path) -> Result<WorldMesh, String> {
         mesh.triangle_count,
         mesh.mesh_ms
     );
-    Ok(mesh)
+    Ok(LoadedWorld { mesh, collision })
 }
 
 /// Runs the app on `event_loop` until the window is closed.
@@ -141,7 +159,7 @@ fn load_and_mesh(path: &Path) -> Result<WorldMesh, String> {
 ///
 /// Returns a message when the event loop cannot be run.
 pub fn run(
-    world: Receiver<Result<WorldMesh, String>>,
+    world: Receiver<Result<LoadedWorld, String>>,
     event_loop: EventLoop<()>,
 ) -> Result<(), String> {
     let mut app = App::new(world);

@@ -12,22 +12,28 @@
 //!
 //! # Input
 //!
-//! Touch and keyboard/mouse both feed the same [`Player`]:
+//! Touch and keyboard/mouse both feed the same [`Body`]:
 //!
 //! * a touch starting on the right half of the window looks around, using the
-//!   movement since the previous event;
+//!   movement since the previous event, and a quick tap there jumps;
 //! * a touch starting on the left half is a virtual joystick, measured from
-//!   where it landed;
-//! * on the desktop, `WASD` moves and raw mouse motion looks.
+//!   where it landed, and pushing it to its edge sprints;
+//! * on the desktop, `WASD` moves, `Space` jumps, `Shift` sprints, and raw mouse
+//!   motion looks.
 //!
-//! Movement is applied once per frame with the measured delta time, so the
-//! camera covers the same distance per second whatever the frame rate.
+//! # Tick rate
+//!
+//! Movement is simulated at Bedrock's fixed 20 ticks per second rather than once
+//! per frame: [`App::advance`] accumulates the measured frame time and runs a
+//! whole number of [`TICK_SECONDS`] steps, so a 60 FPS screen runs three ticks
+//! per frame and a 144 FPS one runs none on some frames, with the same physics
+//! either way. Rendering stays uncapped and gets the FPS counter in the corner.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use spady_world::{MeshVertex, WorldMesh};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -36,24 +42,48 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
 use crate::render::{Renderer, WorldBounds};
+use crate::LoadedWorld;
 
-/// Longest frame the movement integration will honour, in seconds.
+/// Longest frame the tick accumulator will honour, in seconds.
 ///
 /// A frame can be arbitrarily late (a stall, a backgrounded app, a slow first
-/// frame); without a cap the player would jump across the world on resume.
+/// frame); without a cap the app would try to catch up with dozens of ticks and
+/// stall again.
 const MAX_FRAME_SECONDS: f32 = 0.1;
+
+/// Most physics ticks a single frame may run.
+///
+/// At 20 ticks per second this is a fifth of a second of simulation, matching
+/// [`MAX_FRAME_SECONDS`]; anything beyond it is dropped rather than banked, so a
+/// long stall cannot spiral into an ever-growing catch-up.
+const MAX_TICKS_PER_FRAME: u32 = 4;
 
 /// Drag distance, in physical pixels, at which the left-hand joystick reaches
 /// full speed.
 const JOYSTICK_RADIUS: f64 = 120.0;
 
+/// Joystick deflection at which the player sprints, as a fraction of full
+/// travel. Keyboard `W` alone is exactly 1.0.
+const SPRINT_INPUT: f32 = 0.95;
+
+/// Longest press, in milliseconds, that still counts as a tap for jumping.
+const TAP_MILLIS: u128 = 250;
+
+/// How far a touch may travel, in pixels, and still count as a tap.
+const TAP_PIXELS: f64 = 20.0;
+
 /// Where the camera sits before the world arrives.
 ///
 /// Only the sky is visible until then, so the exact spot does not matter; it is
-/// replaced by the world-scaled spawn as soon as the bounds are known.
+/// replaced by the ground-snapped spawn as soon as the world is known.
 const PLACEHOLDER_POSITION: Vec3 = Vec3::new(0.0, 64.0, 0.0);
+
+/// How far above the world centre the player is placed when no ground is found
+/// around it at all.
+const SPAWN_HEIGHT: f32 = 20.0;
 
 /// Concatenates every chunk mesh into one vertex/index pair whose indices are
 /// rebased to the combined vertex array.
@@ -75,9 +105,23 @@ struct PendingGeometry {
 }
 
 /// A touch that is dragging the camera around.
+///
+/// It is also a jump button: a press that ends quickly without travelling far
+/// is a tap, which is how a phone asks to jump without an on-screen button.
 struct LookTouch {
     id: u64,
     last: (f64, f64),
+    start: (f64, f64),
+    started: Instant,
+}
+
+impl LookTouch {
+    /// Whether this touch was a tap rather than a look-drag.
+    fn is_tap(&self, position: (f64, f64)) -> bool {
+        let dx = position.0 - self.start.0;
+        let dy = position.1 - self.start.1;
+        dx.hypot(dy) <= TAP_PIXELS && self.started.elapsed().as_millis() <= TAP_MILLIS
+    }
 }
 
 /// A touch that is acting as the movement joystick.
@@ -94,46 +138,63 @@ struct KeyState {
     back: bool,
     left: bool,
     right: bool,
+    sprint: bool,
 }
 
 /// Geometry and the window-side state that draws it.
 pub(crate) struct App {
     /// The world being loaded, until the loader sends its single message.
-    world: Option<Receiver<Result<WorldMesh, String>>>,
+    world: Option<Receiver<Result<LoadedWorld, String>>>,
     pending: Option<PendingGeometry>,
     player: Player,
+    /// The simulated box the camera rides on.
+    body: Body,
+    /// Solid blocks of the loaded world; empty until it arrives.
+    collision: Collision,
     keys: KeyState,
     look_touch: Option<LookTouch>,
     move_touch: Option<MoveTouch>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    /// When the previous frame started, for the delta-time integration.
+    /// Leftover time that has not yet become a whole tick.
+    accumulator: f32,
+    /// A jump press that has not been consumed by a tick yet.
+    jump_requested: bool,
+    /// When the previous frame started, for the tick accumulator.
     last_frame: Instant,
+    /// Smoothed frames per second, for the corner counter.
+    fps: f32,
 }
 
 impl App {
-    pub(crate) fn new(world: Receiver<Result<WorldMesh, String>>) -> Self {
+    pub(crate) fn new(world: Receiver<Result<LoadedWorld, String>>) -> Self {
+        let body = Body::new(PLACEHOLDER_POSITION);
         Self {
             world: Some(world),
             pending: None,
-            player: Player::new(PLACEHOLDER_POSITION),
+            player: Player::new(body.eye_position()),
+            body,
+            collision: Collision::default(),
             keys: KeyState::default(),
             look_touch: None,
             move_touch: None,
             window: None,
             renderer: None,
+            accumulator: 0.0,
+            jump_requested: false,
             last_frame: Instant::now(),
+            fps: 0.0,
         }
     }
 
-    /// Takes the mesh if the loader has finished, and uploads it.
+    /// Takes the world if the loader has finished, and uploads it.
     ///
     /// The loader sends exactly one message, so the receiver is dropped either
     /// way. A load failure leaves the sky on screen instead of stopping the app:
     /// Android has no way to show the user an error yet.
     fn poll_world(&mut self) {
         enum Polled {
-            Mesh(WorldMesh),
+            World(Box<LoadedWorld>),
             Failed(String),
             Loading,
             Closed,
@@ -141,7 +202,7 @@ impl App {
 
         let polled = match &self.world {
             Some(world) => match world.try_recv() {
-                Ok(Ok(mesh)) => Polled::Mesh(mesh),
+                Ok(Ok(world)) => Polled::World(Box::new(world)),
                 Ok(Err(error)) => Polled::Failed(error),
                 Err(TryRecvError::Empty) => Polled::Loading,
                 Err(TryRecvError::Disconnected) => Polled::Closed,
@@ -151,9 +212,9 @@ impl App {
 
         match polled {
             Polled::Loading => {}
-            Polled::Mesh(mesh) => {
+            Polled::World(world) => {
                 self.world = None;
-                self.adopt_world(mesh);
+                self.adopt_world(*world);
             }
             Polled::Failed(error) => {
                 self.world = None;
@@ -168,23 +229,30 @@ impl App {
         }
     }
 
-    /// Uploads an arrived mesh and places the player in it.
-    fn adopt_world(&mut self, mesh: WorldMesh) {
+    /// Uploads an arrived world and puts the player on top of it.
+    fn adopt_world(&mut self, world: LoadedWorld) {
         let start = Instant::now();
-        let (vertices, indices) = flatten(&mesh);
+        let (vertices, indices) = flatten(&world.mesh);
         log::info!(
             "Flattened {} chunks into {} vertices and {} indices in {} ms",
-            mesh.chunks.len(),
+            world.mesh.chunks.len(),
             vertices.len(),
             indices.len(),
             start.elapsed().as_millis()
         );
 
         let bounds = WorldBounds::of(&vertices);
-        self.player = Player::spawn(bounds.center());
+        self.collision = world.collision;
+        // Snap to the first ground in the centre column, so the player lands on
+        // the world instead of inside it.
+        let feet = spawn_point(&self.collision, bounds);
+        self.body = Body::new(feet);
+        self.accumulator = 0.0;
+        self.player.position = self.body.eye_position();
         log::info!(
-            "Spawned the player at {:?} (world bounds {:?}..{:?})",
+            "Spawned the player at {:?} (feet {:?}, world bounds {:?}..{:?})",
             self.player.position,
+            self.body.feet,
             bounds.min,
             bounds.max
         );
@@ -197,10 +265,10 @@ impl App {
         }
     }
 
-    /// Movement input for this frame as `(forward, strafe)`, each -1..=1.
+    /// Movement input for this tick as `(forward, strafe)`, each -1..=1.
     ///
-    /// Keyboard and joystick add together; the player clamps the combined
-    /// length, so holding both is no faster than either alone.
+    /// Keyboard and joystick add together; the body clamps the combined length,
+    /// so holding both is no faster than either alone.
     fn movement_input(&self) -> (f32, f32) {
         let mut forward = 0.0;
         let mut strafe = 0.0;
@@ -226,13 +294,32 @@ impl App {
         (forward, strafe)
     }
 
-    /// Advances the player by `dt` and refreshes the camera uniform.
-    fn update(&mut self, dt: f32) {
+    /// Advances the simulation by `dt` seconds, in whole Bedrock ticks.
+    ///
+    /// Any time left over stays in the accumulator for the next frame, which is
+    /// what keeps the tick rate exact when frames do not divide evenly into
+    /// 50 ms.
+    fn advance(&mut self, dt: f32) {
+        self.accumulator = (self.accumulator + dt).min(MAX_FRAME_SECONDS);
+
         let (forward, strafe) = self.movement_input();
-        if forward != 0.0 || strafe != 0.0 {
-            self.player.fly(forward, strafe, dt);
+        let input = Vec2::new(strafe, forward);
+        let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
+
+        let mut ticks = 0;
+        while self.accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
+            self.accumulator -= TICK_SECONDS;
+            let jump = std::mem::take(&mut self.jump_requested);
+            self.body
+                .tick(&self.player, input, jump, sprinting, &self.collision);
+            ticks += 1;
         }
-        self.upload_camera();
+
+        if ticks > 0 {
+            // The camera rides the body, one eye height above its feet.
+            self.player.position = self.body.eye_position();
+            self.upload_camera();
+        }
     }
 
     /// Writes the current view-projection for the window's size.
@@ -270,6 +357,8 @@ impl App {
                         self.look_touch = Some(LookTouch {
                             id: touch.id,
                             last: position,
+                            start: position,
+                            started: Instant::now(),
                         });
                     }
                 } else if self.move_touch.is_none() {
@@ -297,8 +386,12 @@ impl App {
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                if self.look_touch.as_ref().is_some_and(|t| t.id == touch.id) {
-                    self.look_touch = None;
+                if let Some(look) = &self.look_touch {
+                    if look.id == touch.id {
+                        self.jump_requested =
+                            touch.phase == TouchPhase::Ended && look.is_tap(position);
+                        self.look_touch = None;
+                    }
                 }
                 if self.move_touch.as_ref().is_some_and(|t| t.id == touch.id) {
                     self.move_touch = None;
@@ -308,7 +401,7 @@ impl App {
     }
 
     /// Tracks the movement keys, leaving other keys to their handlers.
-    fn key(&mut self, key: PhysicalKey, pressed: bool) {
+    fn key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) {
         let PhysicalKey::Code(code) = key else {
             return;
         };
@@ -317,8 +410,28 @@ impl App {
             KeyCode::KeyS => self.keys.back = pressed,
             KeyCode::KeyA => self.keys.left = pressed,
             KeyCode::KeyD => self.keys.right = pressed,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.keys.sprint = pressed,
+            // Jump is edge-triggered: holding the key must not bounce the
+            // player every time it lands.
+            KeyCode::Space if pressed && !repeat => self.jump_requested = true,
             _ => {}
         }
+    }
+}
+
+/// Where the player starts: standing on the build, near the middle of it.
+///
+/// The test worlds sit hundreds of blocks from the origin and can be tall, so a
+/// fixed spawn would put the camera inside rock or in empty sky. The bounding
+/// box's centre is no better: these are builds, so the middle of the box is
+/// often the void between platforms. The centre of mass of the solid blocks
+/// describes where the build actually is, and the nearest block there with room
+/// to stand on is a spot the player can walk off.
+fn spawn_point(collision: &Collision, bounds: WorldBounds) -> Vec3 {
+    let target = collision.solid_center().unwrap_or_else(|| bounds.center());
+    match collision.standing_spot_near(target) {
+        Some(block) => Vec3::new(block.x + 0.5, block.y + 1.0, block.z + 0.5),
+        None => bounds.center() + Vec3::Y * SPAWN_HEIGHT,
     }
 }
 
@@ -379,6 +492,8 @@ impl ApplicationHandler for App {
         // player yet, so write it before the first frame.
         let size = window.inner_size();
         self.upload_camera_for(size.width, size.height);
+        self.last_frame = Instant::now();
+        self.accumulator = 0.0;
         window.request_redraw();
     }
 
@@ -392,6 +507,7 @@ impl ApplicationHandler for App {
         self.look_touch = None;
         self.move_touch = None;
         self.keys = KeyState::default();
+        self.jump_requested = false;
     }
 
     fn window_event(
@@ -407,7 +523,7 @@ impl ApplicationHandler for App {
                 if pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     event_loop.exit();
                 }
-                self.key(event.physical_key, pressed);
+                self.key(event.physical_key, pressed, event.repeat);
             }
             WindowEvent::Touch(touch) => self.touch(touch),
             WindowEvent::Resized(size) => {
@@ -446,9 +562,20 @@ impl ApplicationHandler for App {
         self.last_frame = now;
 
         self.poll_world();
-        self.update(dt.min(MAX_FRAME_SECONDS));
+        self.advance(dt.min(MAX_FRAME_SECONDS));
 
-        // Redraw continuously: movement is applied here, so a frame is the only
+        // Smoothed so the number is readable rather than flickering every frame.
+        let instant = if dt > 0.0 { 1.0 / dt } else { 0.0 };
+        self.fps = if self.fps == 0.0 {
+            instant
+        } else {
+            self.fps * 0.9 + instant * 0.1
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_fps(self.fps);
+        }
+
+        // Redraw continuously: the physics ran above, so a frame is the only
         // thing that makes the new position visible. While suspended there is no
         // surface, so asking for frames would be wasted.
         if self.renderer.as_ref().is_some_and(Renderer::is_ready) {
@@ -456,5 +583,72 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::EYE_HEIGHT;
+
+    #[test]
+    fn the_spawn_stands_on_top_of_the_centre_column() {
+        let mut collision = Collision::default();
+        for x in 0..16 {
+            for z in 0..16 {
+                collision.insert_solid(x, 40, z);
+            }
+        }
+        let bounds = WorldBounds {
+            min: Vec3::new(0.0, 40.0, 0.0),
+            max: Vec3::new(16.0, 41.0, 16.0),
+        };
+        let feet = spawn_point(&collision, bounds);
+        assert_eq!(feet.y, 41.0, "{feet:?}");
+        // Standing in the middle of a block next to the centre, not on a corner.
+        assert!((feet.x - 8.0).abs() <= 0.5, "{feet:?}");
+        assert!((feet.z - 8.0).abs() <= 0.5, "{feet:?}");
+        assert_eq!(feet.x.fract(), 0.5);
+        assert_eq!(feet.z.fract(), 0.5);
+        assert!(!collision.is_solid(feet.x.floor() as i32, feet.y as i32, feet.z.floor() as i32));
+    }
+
+    #[test]
+    fn a_hole_at_the_centre_is_stepped_over_to_the_nearest_ground() {
+        let mut collision = Collision::default();
+        // Ground everywhere except the exact centre column.
+        for x in 0..16 {
+            for z in 0..16 {
+                if (x, z) == (8, 8) {
+                    continue;
+                }
+                collision.insert_solid(x, 40, z);
+            }
+        }
+        let bounds = WorldBounds {
+            min: Vec3::new(0.0, 40.0, 0.0),
+            max: Vec3::new(16.0, 41.0, 16.0),
+        };
+        let feet = spawn_point(&collision, bounds);
+        assert_eq!(feet.y, 41.0, "{feet:?}");
+        assert_ne!((feet.x.floor() as i32, feet.z.floor() as i32), (8, 8));
+        // Still next to the centre, not across the world.
+        assert!((feet.x - 8.5).abs() <= 1.5 && (feet.z - 8.5).abs() <= 1.5);
+    }
+
+    #[test]
+    fn no_ground_falls_back_to_the_world_centre_and_up() {
+        let bounds = WorldBounds {
+            min: Vec3::new(0.0, 60.0, 0.0),
+            max: Vec3::new(10.0, 80.0, 10.0),
+        };
+        let feet = spawn_point(&Collision::default(), bounds);
+        assert_eq!(feet, bounds.center() + Vec3::Y * SPAWN_HEIGHT);
+    }
+
+    #[test]
+    fn the_camera_rides_one_eye_height_above_the_feet() {
+        let body = Body::new(Vec3::new(4.0, 64.0, -7.0));
+        assert_eq!(body.eye_position(), Vec3::new(4.0, 64.0 + EYE_HEIGHT, -7.0));
     }
 }

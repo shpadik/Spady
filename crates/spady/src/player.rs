@@ -1,16 +1,16 @@
-//! The player's camera: where it is, which way it looks, and how input moves
-//! it.
-//!
-//! This is a flying camera, not a body: there is no gravity, no collision, and
-//! no block knowledge here. It only turns look/touch input into a position and
-//! an orientation, and an orientation into the view-projection matrix the
+//! The player's camera: where it is, which way it looks, and the matrix the
 //! shader consumes.
+//!
+//! This module knows nothing about gravity, collision, or blocks; those live in
+//! [`crate::physics`], which moves a box around the world and then hands the
+//! resulting eye position here. Keeping the two apart is what lets the camera
+//! stay a pure function of position and angles.
 //!
 //! Angles are radians, with `yaw` 0 looking down `-Z` and increasing towards
 //! `+X` (turning right), and `pitch` positive looking up. The axes match the
 //! right-handed world the mesher emits, so no conversion is needed anywhere.
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec3};
 
 /// Vertical field of view in degrees.
 const FIELD_OF_VIEW_DEGREES: f32 = 70.0;
@@ -23,11 +23,8 @@ const NEAR: f32 = 0.1;
 /// world's extent, so nothing is cut off by distance yet.
 const FAR: f32 = 4096.0;
 
-/// How fast the camera flies, in blocks per second.
-pub const FLY_SPEED: f32 = 15.0;
-
-/// How far above the centre of the world the player starts.
-pub const SPAWN_HEIGHT: f32 = 20.0;
+/// How far the eyes sit above the feet, in blocks.
+pub const EYE_HEIGHT: f32 = 1.62;
 
 /// Radians of turn per pixel of mouse or touch drag.
 const LOOK_SENSITIVITY: f32 = 0.004;
@@ -62,16 +59,6 @@ impl Player {
         }
     }
 
-    /// A player [`SPAWN_HEIGHT`] above `world_center`, looking forward.
-    ///
-    /// The spawn is derived from the world bounds rather than a fixed point
-    /// because the test worlds sit hundreds of blocks from the origin; a
-    /// hardcoded position would drop the camera in empty sky.
-    #[must_use]
-    pub fn spawn(world_center: Vec3) -> Self {
-        Self::new(world_center + Vec3::Y * SPAWN_HEIGHT)
-    }
-
     /// Turns the camera by a pointer drag of `(dx, dy)` pixels.
     ///
     /// The deltas are screen-space with `y` increasing downwards, as winit
@@ -93,7 +80,7 @@ impl Player {
     }
 
     /// Unit vector along the heading, ignoring pitch, so looking up does not
-    /// slow forward flight.
+    /// slow movement.
     #[must_use]
     pub fn forward(&self) -> Vec3 {
         Vec3::new(self.yaw.sin(), 0.0, -self.yaw.cos())
@@ -103,19 +90,6 @@ impl Player {
     #[must_use]
     pub fn right(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin())
-    }
-
-    /// Moves at [`FLY_SPEED`] for `dt` seconds.
-    ///
-    /// `forward` and `strafe` are joystick-like inputs, positive meaning
-    /// forward and right. Their combined length is clamped to one, so holding a
-    /// diagonal is not faster than holding a cardinal direction.
-    pub fn fly(&mut self, forward: f32, strafe: f32, dt: f32) {
-        let input = Vec2::new(strafe, forward);
-        let length = input.length();
-        let input = if length > 1.0 { input / length } else { input };
-        let step = self.forward() * input.y + self.right() * input.x;
-        self.position += step * (FLY_SPEED * dt);
     }
 
     /// View-projection matrix for a `width` x `height` viewport.
@@ -141,20 +115,19 @@ mod tests {
     }
 
     #[test]
-    fn spawn_sits_twenty_blocks_above_the_world_centre() {
-        let center = Vec3::new(568.0, 80.0, 1120.0);
-        let player = Player::spawn(center);
-        assert_eq!(player.position - center, Vec3::Y * 20.0);
-        // Looking forward means level, not down as the old framing camera did.
-        assert_eq!(player.pitch, 0.0);
-    }
-
-    #[test]
     fn a_fresh_player_looks_down_negative_z() {
         let player = Player::new(Vec3::ZERO);
         assert_eq!(player.direction(), Vec3::new(0.0, 0.0, -1.0));
         assert_eq!(player.forward(), Vec3::new(0.0, 0.0, -1.0));
         assert_eq!(player.right(), Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_eyes_sit_above_the_feet() {
+        let feet = Vec3::new(12.5, 64.0, -8.5);
+        let body = crate::physics::Body::new(feet);
+        assert_eq!(body.eye_position(), feet + Vec3::Y * EYE_HEIGHT);
+        assert!((body.eye_position().y - 65.62).abs() < 1e-6);
     }
 
     #[test]
@@ -192,41 +165,6 @@ mod tests {
         }
         assert!((player.pitch + MAX_PITCH_RADIANS).abs() < 1e-6);
         assert!(player.direction().y > -1.0);
-    }
-
-    #[test]
-    fn flying_forward_moves_fifteen_blocks_per_second() {
-        let mut player = Player::new(Vec3::Y * 64.0);
-        player.fly(1.0, 0.0, 1.0);
-        assert!((player.position - Vec3::new(0.0, 64.0, -FLY_SPEED)).length() < 1e-4);
-        // Half a second at half stick is a quarter of the full distance.
-        player.fly(0.5, 0.0, 0.5);
-        assert!((player.position.z + FLY_SPEED + FLY_SPEED * 0.25).abs() < 1e-4);
-    }
-
-    #[test]
-    fn a_diagonal_is_no_faster_than_a_cardinal_direction() {
-        let mut straight = Player::new(Vec3::ZERO);
-        straight.fly(1.0, 0.0, 1.0);
-        let mut diagonal = Player::new(Vec3::ZERO);
-        diagonal.fly(1.0, 1.0, 1.0);
-        assert!((straight.position.length() - diagonal.position.length()).abs() < 1e-4);
-        assert!((diagonal.position.length() - FLY_SPEED).abs() < 1e-4);
-    }
-
-    #[test]
-    fn looking_up_does_not_slow_forward_flight() {
-        let mut level = Player::new(Vec3::ZERO);
-        level.fly(1.0, 0.0, 1.0);
-        let mut up = Player::new(Vec3::ZERO);
-        up.look(0.0, -1000.0);
-        up.fly(1.0, 0.0, 1.0);
-        assert!(
-            up.position.y.abs() < 1e-6,
-            "flew vertically: {:?}",
-            up.position
-        );
-        assert!((level.position - up.position).length() < 1e-4);
     }
 
     #[test]

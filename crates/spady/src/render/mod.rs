@@ -20,10 +20,20 @@
 //! background loader hands the mesh over, [`Renderer::set_geometry`] uploads it
 //! into fresh buffers, and [`Renderer::set_view`] then takes the camera matrix
 //! that [`crate::player::Player`] rebuilds every frame.
+//!
+//! # Frame rate
+//!
+//! The surface presents without waiting for vertical sync, so the frame rate is
+//! limited by the device rather than by the display's refresh, and the current
+//! rate is drawn in the corner by [`hud`].
+
+mod hud;
 
 use std::error::Error;
 use std::mem::size_of;
 use std::sync::Arc;
+
+use hud::Hud;
 
 use glam::{Mat4, Vec3};
 use spady_world::MeshVertex;
@@ -131,6 +141,9 @@ pub struct Renderer {
     camera_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     surface: Option<SurfaceState>,
+    /// The corner readout, and the rate it last showed.
+    hud: Hud,
+    fps: f32,
 }
 
 impl Renderer {
@@ -284,6 +297,7 @@ impl Renderer {
             cache: None,
         });
 
+        let hud = Hud::new(&device, format);
         let mut renderer = Self {
             instance,
             adapter,
@@ -294,6 +308,8 @@ impl Renderer {
             camera_buffer,
             bind_group,
             surface: None,
+            hud,
+            fps: 0.0,
         };
         renderer.resume(&window)?;
         Ok(renderer)
@@ -322,8 +338,10 @@ impl Renderer {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| "the selected adapter cannot present to this window".to_string())?;
-        // `Fifo` is the only present mode every backend guarantees.
-        config.present_mode = wgpu::PresentMode::Fifo;
+        // Uncapped: `AutoNoVsync` uses immediate or mailbox presentation when
+        // the driver has it, so the frame rate is not pinned to the display's
+        // refresh. wgpu falls back to fifo when neither is available.
+        config.present_mode = wgpu::PresentMode::AutoNoVsync;
         surface.configure(&self.device, &config);
         let depth_view = create_depth_view(&self.device, &config);
 
@@ -407,6 +425,14 @@ impl Renderer {
         });
     }
 
+    /// Records the rate the corner readout should show.
+    ///
+    /// The app measures it, because only the app knows when a frame began; the
+    /// renderer just draws whatever number it was last given.
+    pub fn set_fps(&mut self, fps: f32) {
+        self.fps = fps;
+    }
+
     /// Uploads the view-projection matrix for the frame about to be drawn.
     ///
     /// The app calls this every frame, because the player moves and turns
@@ -488,6 +514,29 @@ impl Renderer {
                 pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
             }
+        }
+
+        // The readout is a separate pass so it can ignore depth and blend over
+        // the finished frame instead of being occluded by the world.
+        self.hud.prepare(&self.queue, self.fps);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hud pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.hud.draw(&mut pass);
         }
 
         self.queue.submit(Some(encoder.finish()));
