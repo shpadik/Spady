@@ -60,14 +60,17 @@ const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/ent
 /// how large that arm looks, the way a viewmodel's field of view does. It is
 /// framing, not geometry, and one of the few numbers here that the files cannot
 /// supply.
-pub const VIEWMODEL_SCALE: f32 = 1.2;
+pub const VIEWMODEL_SCALE: f32 = 1.5;
 
-/// Where the model's eye sits in front of the camera, in blocks: a little to the
-/// right of centre, a touch above it, and in front.
+/// Where the model's eye sits in front of the camera, in blocks: right of centre
+/// and below it, in front.
 ///
 /// The animation file moves the arm relative to the eye; this places that eye in
-/// the frame. Nothing here rotates the arm.
-pub const VIEWMODEL_OFFSET: Vec3 = Vec3::new(0.34, -0.08, -0.62);
+/// the frame. Sitting the eye low and to the right puts the shoulder outside the
+/// frame, so the forearm - not the sleeve - is what enters the bottom-right
+/// corner, which is how vanilla's first-person camera frames an empty hand.
+/// Nothing here rotates the arm.
+pub const VIEWMODEL_OFFSET: Vec3 = Vec3::new(0.28, -0.51, -0.62);
 
 /// Vertical field of view of the hand's own projection, in degrees.
 pub const HAND_FOV_DEGREES: f32 = 70.0;
