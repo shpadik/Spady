@@ -193,7 +193,7 @@ pub struct Renderer {
     offscreen: Option<Offscreen>,
     /// The arm, drawn in front of everything.
     hand: HandPass,
-    /// The corner readout, and the rate it last showed.
+    /// The crosshair and corner readout, and the rate the readout last showed.
     hud: Hud,
     fps: f32,
 }
@@ -432,6 +432,8 @@ impl Renderer {
     }
 
     /// Reconfigures the surface and depth buffer after a window resize.
+    /// `size` is the window's physical size, cutout and all: the surface must
+    /// cover every pixel the display gives us, not an inset safe area.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
@@ -566,8 +568,8 @@ impl Renderer {
     /// Draws one frame into an offscreen target and returns its pixels.
     ///
     /// The same code path as [`Self::render`] minus the surface, so a screenshot
-    /// taken here shows what the phone would show: world, depth, and the corner
-    /// readout.
+    /// taken here shows what the phone would show: world, depth, the arm, and
+    /// the crosshair and corner readout on top.
     ///
     /// # Errors
     ///
@@ -731,9 +733,21 @@ impl Renderer {
             self.hand.draw(&mut pass);
         }
 
-        // The readout is a separate pass so it can ignore depth and blend over
-        // the finished frame instead of being occluded by the world.
-        self.hud.prepare(&self.queue, self.fps);
+        // The overlay is a separate pass so it can ignore depth and blend over
+        // the finished frame instead of being occluded by the world. Its size
+        // is the frame's, so the crosshair can stay square in pixels.
+        let (frame_width, frame_height) = self
+            .surface
+            .as_ref()
+            .map(|state| (state.config.width, state.config.height))
+            .or_else(|| {
+                self.offscreen
+                    .as_ref()
+                    .map(|offscreen| (offscreen.width, offscreen.height))
+            })
+            .unwrap_or((1, 1));
+        self.hud
+            .prepare(&self.queue, self.fps, frame_width, frame_height);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud pass"),

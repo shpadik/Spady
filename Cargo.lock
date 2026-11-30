@@ -2049,6 +2049,7 @@ dependencies = [
  "bytemuck",
  "glam 0.30.10",
  "image",
+ "jni",
  "log",
  "pollster",
  "serde",

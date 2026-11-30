@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The theme the activity runs with (see `android:theme` in the Gradle-free
+  manifest that cargo-apk generates from `Cargo.toml`).
+
+  `Theme.NoTitleBar.Fullscreen` removes the title bar and the status bar, so the
+  clock and battery icons no longer sit on top of the game. The navigation bar
+  is hidden at runtime from `src/immersive.rs`, because no theme attribute can
+  enter Android's sticky immersive mode.
+-->
+<resources>
+    <style name="SpadyTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+</resources>

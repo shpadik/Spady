@@ -1,9 +1,16 @@
-//! Frames-per-second readout drawn in the top-right corner.
+//! Screen-space overlay: the crosshair in the middle and the frames-per-second
+//! readout in the top-right corner.
 //!
 //! The app has no text rendering, and pulling in a font atlas for four digits
 //! would be far more machinery than the readout is worth. Seven-segment digits
 //! are instead emitted as rectangles straight into clip space, which needs one
 //! tiny pipeline, one vertex buffer, and no texture at all.
+//!
+//! Every vertex is already in clip space, so the shader only has to pass it
+//! through. That space is `-1..=1` with `y` up: the centre of the screen is
+//! `(0.0, 0.0)`, which is exactly where the crosshair is built. One unit is
+//! half the viewport in each direction, so a square in *pixels* is not a square
+//! in clip space and the crosshair is sized from the frame it is drawn into.
 //!
 //! The overlay is drawn after the world with the colour target loaded rather
 //! than cleared, and with no depth attachment, so it always sits on top.
@@ -13,8 +20,14 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 
 /// Vertex capacity: 24 characters of seven segments, six vertices each, which is
-/// more than the readout can ever use.
-const MAX_VERTICES: usize = 24 * 7 * 6;
+/// more than the readout can ever use, plus the crosshair's two triangles.
+const MAX_VERTICES: usize = 24 * 7 * 6 + 6;
+
+/// Side of the crosshair square, in physical pixels.
+///
+/// Minecraft's crosshair grows with the GUI scale; a fixed pixel size is what
+/// keeps it the same relative size on a phone and on a tablet.
+const CROSSHAIR_SIZE: f32 = 8.0;
 
 /// Height of a character cell in clip space (2.0 is the full screen height).
 const CELL_HEIGHT: f32 = 0.07;
@@ -157,9 +170,17 @@ impl Hud {
         }
     }
 
-    /// Rebuilds the "[fps] FPS" readout and uploads it.
-    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, fps: f32) {
+    /// Rebuilds the crosshair and the "[fps] FPS" readout, and uploads them.
+    ///
+    /// `width` and `height` are the target's size in physical pixels, which is
+    /// what lets the crosshair be square even though clip space is not: a wide
+    /// screen compresses `x`, so the same pixel side is a different clip-space
+    /// width than height.
+    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, fps: f32, width: u32, height: u32) {
         self.vertices.clear();
+        // Added first so the crosshair is never the rectangle a full buffer
+        // drops, and so it always sits under the readout.
+        push_crosshair(width, height, &mut self.vertices);
         let text = format!("{} FPS", fps.round().clamp(0.0, 9999.0) as u32);
         layout_text(&text, &mut self.vertices);
 
@@ -178,6 +199,18 @@ impl Hud {
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
     }
+}
+
+/// Emits the crosshair: one white square centred on clip-space `(0.0, 0.0)`.
+///
+/// The screen centre is the origin of clip space, so the square is symmetric
+/// about zero on both axes. Its side is converted from pixels separately for
+/// each axis, because one clip-space unit is `width / 2` pixels horizontally
+/// and `height / 2` vertically.
+fn push_crosshair(width: u32, height: u32, out: &mut Vec<HudVertex>) {
+    let half_x = CROSSHAIR_SIZE / width.max(1) as f32;
+    let half_y = CROSSHAIR_SIZE / height.max(1) as f32;
+    push_rect(-half_x, -half_y, half_x * 2.0, half_y * 2.0, out);
 }
 
 /// Lays `text` out right-aligned against the top-right corner.
@@ -282,6 +315,20 @@ mod tests {
         vertices
     }
 
+    fn bounds(vertices: &[HudVertex]) -> (f32, f32, f32, f32) {
+        vertices.iter().fold(
+            (f32::MAX, f32::MIN, f32::MAX, f32::MIN),
+            |(min_x, max_x, min_y, max_y), vertex| {
+                (
+                    min_x.min(vertex.position[0]),
+                    max_x.max(vertex.position[0]),
+                    min_y.min(vertex.position[1]),
+                    max_y.max(vertex.position[1]),
+                )
+            },
+        )
+    }
+
     #[test]
     fn the_overlay_shader_parses_and_validates() {
         // No GPU in CI, so the shader goes through the same front end wgpu uses.
@@ -317,6 +364,44 @@ mod tests {
         assert_eq!(vertices.len() % 6, 0);
         // "8" lights all seven segments, "FPS" lights four, five, and five.
         assert_eq!(vertices.len() / 6, 7 + 4 + 5 + 5);
+    }
+
+    #[test]
+    fn the_crosshair_is_a_square_centred_on_the_screen() {
+        let mut vertices = Vec::new();
+        push_crosshair(1280, 720, &mut vertices);
+        assert_eq!(vertices.len(), 6, "two triangles");
+
+        let (min_x, max_x, min_y, max_y) = bounds(&vertices);
+        // Exactly at the origin of clip space, on both axes.
+        assert!(
+            (min_x + max_x).abs() < 1e-6,
+            "x is not centred: {min_x}..{max_x}"
+        );
+        assert!(
+            (min_y + max_y).abs() < 1e-6,
+            "y is not centred: {min_y}..{max_y}"
+        );
+        // Square in pixels, not in clip space: the extent is 8 px on each axis.
+        let pixels_wide = (max_x - min_x) * 1280.0 / 2.0;
+        let pixels_high = (max_y - min_y) * 720.0 / 2.0;
+        assert!((pixels_wide - CROSSHAIR_SIZE).abs() < 1e-3, "{pixels_wide}");
+        assert!((pixels_high - CROSSHAIR_SIZE).abs() < 1e-3, "{pixels_high}");
+        // Small, but big enough to see.
+        assert!((2.0..=64.0).contains(&pixels_wide));
+    }
+
+    #[test]
+    fn the_crosshair_is_drawn_before_the_readout() {
+        // The two never overlap, but the order matters for the vertex-buffer
+        // guard: the crosshair must survive a full readout.
+        let mut vertices = Vec::new();
+        push_crosshair(1280, 720, &mut vertices);
+        let crosshair = vertices.len();
+        layout_text("9999 FPS", &mut vertices);
+        let (_, _, min_y, _) = bounds(&vertices[..crosshair]);
+        assert!(min_y < 0.0);
+        assert!(vertices.len() > crosshair, "the readout drew nothing");
     }
 
     #[test]

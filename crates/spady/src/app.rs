@@ -50,7 +50,7 @@ use winit::event::{
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::hand::{hand_projection, Animator, HandAssets};
 use crate::physics::{Body, Collision, TICK_SECONDS};
@@ -495,9 +495,15 @@ impl ApplicationHandler for App {
         let window = match &self.window {
             Some(window) => Arc::clone(window),
             None => {
+                // A game wants the whole display: no title bar, no borders, and
+                // on Android nothing but the app. winit's Android backend does
+                // not act on this itself (it logs a warning and leaves the
+                // window alone), so there the fullscreen theme in
+                // `android-res` and `crate::immersive` do the real work.
                 let attributes = Window::default_attributes()
                     .with_title("Spady")
-                    .with_inner_size(LogicalSize::new(1280.0, 720.0));
+                    .with_inner_size(LogicalSize::new(1280.0, 720.0))
+                    .with_fullscreen(Some(Fullscreen::Borderless(None)));
                 match event_loop.create_window(attributes) {
                     Ok(window) => {
                         let window = Arc::new(window);
@@ -541,9 +547,16 @@ impl ApplicationHandler for App {
             }
         }
 
+        // The surface follows the *physical* window, not an inset safe area: on
+        // Android the activity owns the whole display (the cutout included), and
+        // configuring the surface from anything smaller would leave the strips
+        // the insets cover undrawn, which reads as a black bar.
+        let size = window.inner_size();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(size);
+        }
         // The surface starts with whatever the uniform held, which is not this
         // player yet, so write it before the first frame.
-        let size = window.inner_size();
         self.upload_camera_for(size.width, size.height);
         self.last_frame = Instant::now();
         self.accumulator = 0.0;

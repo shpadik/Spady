@@ -22,10 +22,10 @@
 //! [`model_matrix`] then places that space in front of the camera, which is what
 //! makes the arm follow the view without any view matrix of its own.
 //!
-//! The base transform is Minecraft's first-person viewmodel transform: translate
-//! `(0.56, -0.52, -0.72)`, yaw `-45` degrees, uniform scale `0.4`. The animation
-//! is applied inside it, so a keyframe moves the arm within the hand's own space
-//! rather than in world space.
+//! The base transform places the arm's shoulder pivot at
+//! `(0.5, -0.5, -0.8)` in front of the camera, yaws it `-45` degrees and scales
+//! it up by `1.5`. The animation is applied inside it, so a keyframe moves the
+//! arm within the hand's own space rather than in world space.
 //!
 //! [`hand_projection`] is the projection the hand is drawn with: its own field
 //! of view and its own near plane, so the arm's framing does not depend on the
@@ -55,8 +55,10 @@ const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/ent
 ///
 /// Camera space looks down `-Z` with `+X` to the right and `+Y` up, so this is
 /// in front of the eye, to the right of it, and below it: the corner a
-/// first-person hand belongs in.
-pub const BASE_TRANSLATE: Vec3 = Vec3::new(0.56, -0.52, -0.72);
+/// first-person hand belongs in. Close enough that the arm is large on screen,
+/// and low enough that its shoulder sits near the bottom edge the way
+/// Minecraft's does.
+pub const BASE_TRANSLATE: Vec3 = Vec3::new(0.5, -0.5, -0.8);
 
 /// Yaw applied to the whole hand, in radians: `-45` degrees, the angle Minecraft
 /// turns the right arm by so the player sees the side of it rather than the
@@ -64,7 +66,11 @@ pub const BASE_TRANSLATE: Vec3 = Vec3::new(0.56, -0.52, -0.72);
 pub const BASE_YAW: f32 = -std::f32::consts::FRAC_PI_4;
 
 /// Size of the whole hand relative to its model.
-pub const BASE_SCALE: f32 = 0.4;
+///
+/// The model is measured in sixteenths of a block, so an unscaled arm is only
+/// a third of a block tall; it is blown up here until it fills the corner the
+/// way a first-person viewmodel should.
+pub const BASE_SCALE: f32 = 1.5;
 
 /// Vertical field of view of the hand's own projection, in degrees.
 pub const HAND_FOV_DEGREES: f32 = 70.0;
@@ -277,9 +283,9 @@ mod tests {
 
     #[test]
     fn the_base_transform_is_the_viewmodel_one() {
-        assert_eq!(BASE_TRANSLATE, Vec3::new(0.56, -0.52, -0.72));
+        assert_eq!(BASE_TRANSLATE, Vec3::new(0.5, -0.5, -0.8));
         assert!((BASE_YAW + FRAC_PI_4).abs() < 1e-6, "yaw is -45 degrees");
-        assert!((BASE_SCALE - 0.4).abs() < 1e-6);
+        assert!((BASE_SCALE - 1.5).abs() < 1e-6);
         assert_eq!((HAND_FOV_DEGREES, HAND_NEAR, HAND_FAR), (70.0, 0.05, 100.0));
     }
 
@@ -390,6 +396,37 @@ mod tests {
             }
         }
         assert!(on_screen > 0, "the whole arm is outside the frame");
+    }
+
+    #[test]
+    fn the_arm_fills_a_useful_part_of_the_frame() {
+        let assets = HandAssets::embedded();
+        let projection = hand_projection(1280, 720);
+        let model = model_matrix(&Pose::default());
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        for vertex in &assets.mesh.vertices {
+            let clip = projection * model * Vec3::from(vertex.position).extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            // Only the part that is actually on screen counts; the rest of the
+            // arm hangs below the frame.
+            let x = ndc.x.clamp(-1.0, 1.0);
+            let y = ndc.y.clamp(-1.0, 1.0);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        // A foreground arm, not a speck in the corner: at least a sixth of the
+        // screen's height, and on the right-hand side where the right arm goes.
+        assert!(
+            max_y - min_y >= 0.15,
+            "the visible arm is only {} of the screen tall",
+            max_y - min_y
+        );
+        assert!(min_x > 0.0, "the right arm must be on the right: {min_x}");
+        assert!(max_x > 0.3, "the arm is squeezed into the edge: {max_x}");
+        assert!(min_y < -0.9, "the arm should run off the bottom: {min_y}");
     }
 
     #[test]

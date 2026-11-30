@@ -23,9 +23,12 @@ serde_json = "1"
 # features off avoids pulling in every codec for the Android build.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# Only the Android build has a logcat to write to.
+# Only the Android build has a logcat to write to, and only it needs JNI to
+# hide the system bars (see `src/immersive.rs`). `android-activity` already
+# depends on the same `jni` release, so this adds no crate to the build.
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
+jni = "0.22"
 
 # `cargo-apk` links the `android_main` entry point from a cdylib; the rlib keeps
 # the desktop binary and the unit tests using the same code.
@@ -41,6 +44,10 @@ path = "src/main.rs"
 [package.metadata.android]
 package = "com.spady.client"
 apk_name = "spady"
+# Extra resources merged into the APK by `aapt`. They hold the fullscreen theme
+# the application below asks for, including the display-cutout mode that stops
+# the notch from leaving a black bar beside the world in landscape.
+resources = "android-res"
 
 # cargo-apk 0.10.x reads application attributes from a nested `application`
 # table. Keeping native libraries extractable avoids the installer requiring
@@ -49,6 +56,8 @@ apk_name = "spady"
 # "Failed to extract native libraries" on modern Android.
 [package.metadata.android.application]
 extract_native_libs = true
+# No title bar and no status bar. The theme lives in `android-res/values`.
+theme = "@style/SpadyTheme"
 
 # The SDK versions belong in a nested `sdk` table; cargo-apk falls back to
 # target SDK 30 when they are placed at the root.

@@ -16,6 +16,10 @@ pub mod player;
 pub mod render;
 
 mod app;
+// Immersive mode is an Android-only concern, and the JNI code needs the
+// activity handle that only that entry point has.
+#[cfg(target_os = "android")]
+mod immersive;
 mod logging;
 
 use std::path::Path;
@@ -187,6 +191,10 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // readable from logcat.
     init_logging();
     log::info!("android_main: starting Spady");
+
+    // The theme already removed the title and status bars; this also hides the
+    // navigation bar and lets the content use the display cutout's space.
+    immersive::hide_system_ui(&app);
 
     // The `AndroidApp` is not global state, so the event loop has to be told
     // which activity it belongs to before it is built.

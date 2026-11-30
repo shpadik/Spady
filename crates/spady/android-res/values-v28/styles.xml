@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  API 28 added `windowLayoutInDisplayCutoutMode`, so the cutout is only
+  requested from here: older platforms would ignore it, but keeping it out of
+  the base theme also keeps their resource table honest.
+
+  `shortEdges` lets the window extend into a notch on the short edges of the
+  display (the left and right edges in landscape). Without it Android lays the
+  window out beside the cutout and the uncovered strip shows up as a black bar
+  exactly like the one that was reported on the left of the screen.
+-->
+<resources>
+    <style name="SpadyTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>
