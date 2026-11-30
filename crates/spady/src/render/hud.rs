@@ -208,9 +208,16 @@ impl Hud {
 /// each axis, because one clip-space unit is `width / 2` pixels horizontally
 /// and `height / 2` vertically.
 fn push_crosshair(width: u32, height: u32, out: &mut Vec<HudVertex>) {
-    let half_x = CROSSHAIR_SIZE / width.max(1) as f32;
-    let half_y = CROSSHAIR_SIZE / height.max(1) as f32;
-    push_rect(-half_x, -half_y, half_x * 2.0, half_y * 2.0, out);
+    let half = CROSSHAIR_SIZE;
+    let thickness = 2.0_f32;
+    // Horizontal bar.
+    let hx = half / width.max(1) as f32;
+    let ty = thickness / height.max(1) as f32;
+    push_rect(-hx, -ty, hx * 2.0, ty * 2.0, out);
+    // Vertical bar.
+    let tx = thickness / width.max(1) as f32;
+    let hy = half / height.max(1) as f32;
+    push_rect(-tx, -hy, tx * 2.0, hy * 2.0, out);
 }
 
 /// Lays `text` out right-aligned against the top-right corner.
@@ -370,7 +377,7 @@ mod tests {
     fn the_crosshair_is_a_square_centred_on_the_screen() {
         let mut vertices = Vec::new();
         push_crosshair(1280, 720, &mut vertices);
-        assert_eq!(vertices.len(), 6, "two triangles");
+        assert_eq!(vertices.len(), 12, "two bars, two triangles each");
 
         let (min_x, max_x, min_y, max_y) = bounds(&vertices);
         // Exactly at the origin of clip space, on both axes.

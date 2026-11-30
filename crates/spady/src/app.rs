@@ -52,7 +52,6 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::hand::{hand_projection, Animator, HandAssets};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
 use crate::render::{Renderer, WorldBounds};
@@ -174,16 +173,10 @@ pub(crate) struct App {
     move_touch: Option<MoveTouch>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    /// The arm's model, skin and animation clips.
-    hand: HandAssets,
-    /// Which hand clip is playing, and how far into it.
-    animator: Animator,
     /// Leftover time that has not yet become a whole tick.
     accumulator: f32,
     /// A jump press that has not been consumed by a tick yet.
     jump_requested: bool,
-    /// A tap that should swing the arm on the next frame.
-    attack_requested: bool,
     /// When the previous frame started, for the tick accumulator.
     last_frame: Instant,
     /// Smoothed frames per second, for the corner counter.
@@ -207,13 +200,8 @@ impl App {
             move_touch: None,
             window: None,
             renderer: None,
-            // Compiled into the binary and decoded before the window exists, so
-            // the first frame already has the hand.
-            hand: HandAssets::embedded(),
-            animator: Animator::new(),
             accumulator: 0.0,
             jump_requested: false,
-            attack_requested: false,
             last_frame: Instant::now(),
             fps: 0.0,
             previous_position: eye,
@@ -342,15 +330,6 @@ impl App {
         let input = Vec2::new(strafe, forward);
         let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
 
-        // The hand runs on wall-clock time rather than on ticks: a swing should
-        // look the same at 30 FPS and at 240, and it is not part of the
-        // simulation.
-        if std::mem::take(&mut self.attack_requested) {
-            self.animator.trigger_attack();
-        }
-        self.animator
-            .update(dt, input.length() > 0.01, &self.hand.clips);
-
         let mut ticks = 0;
         while self.accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
             self.accumulator -= TICK_SECONDS;
@@ -383,14 +362,9 @@ impl App {
     }
 
     fn upload_camera_for(&mut self, width: u32, height: u32) {
-        // The hand is in camera space, so it needs its own projection and the
-        // pose sampled for this instant.
         let view_projection = self.player.view_projection(width, height);
-        let projection = hand_projection(width, height);
-        let pose = self.animator.pose(&self.hand.clips);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);
-            renderer.set_hand(projection, &pose);
         }
     }
 
@@ -447,9 +421,6 @@ impl App {
                     if look.id == touch.id {
                         let tap = touch.phase == TouchPhase::Ended && look.is_tap(position);
                         self.jump_requested = tap;
-                        // The same tap is the attack: Minecraft's touch controls
-                        // swing the arm on a tap and look on a drag.
-                        self.attack_requested = tap;
                         self.look_touch = None;
                     }
                 }
@@ -528,7 +499,7 @@ impl ApplicationHandler for App {
 
         match &mut self.renderer {
             // First resume: everything is created once, including the surface.
-            None => match Renderer::new(Arc::clone(&window), &self.hand) {
+            None => match Renderer::new(Arc::clone(&window)) {
                 Ok(mut renderer) => {
                     // A mesh that finished loading while the window was being
                     // created is uploaded now, so it is never lost.
@@ -581,7 +552,6 @@ impl ApplicationHandler for App {
         self.move_touch = None;
         self.keys = KeyState::default();
         self.jump_requested = false;
-        self.attack_requested = false;
     }
 
     fn window_event(
@@ -606,7 +576,7 @@ impl ApplicationHandler for App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => self.attack_requested = true,
+            } => {}
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
