@@ -24,16 +24,9 @@
 //!   --look YAW PITCH camera angles in degrees, default 0 -15
 //!   --ticks N        step the physics N times before drawing, default 0
 //!   --fps F          number the HUD shows, default 240
-//!   --hand STATE     idle (default), walk, attack, or none
-//!   --hand-time S    seconds into the hand clip, default 0.6
 //!   --no-physics     leave the body at the camera position
 //!   --gpu            draw with wgpu instead of the CPU rasterizer
 //! ```
-//!
-//! The hand comes from the same compiled-in model, skin and animation the game
-//! uses, through [`spady::hand::HandAssets`], and is drawn here with the same
-//! transform, projection and texture sampling, so a frame shows the arm the
-//! phone would show.
 //!
 //! The output is raw RGBA, one row after another, top row first; convert it
 //! with `scripts/rgba-to-png.py`.
