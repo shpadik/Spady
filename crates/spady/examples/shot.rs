@@ -30,9 +30,10 @@
 //!   --gpu            draw with wgpu instead of the CPU rasterizer
 //! ```
 //!
-//! The hand is loaded from the same three files the game reads, through
-//! [`spady::hand::HandAssets`], and is drawn here with the same transform and
-//! texture sampling, so a frame shows the arm the phone would show.
+//! The hand comes from the same compiled-in model, skin and animation the game
+//! uses, through [`spady::hand::HandAssets`], and is drawn here with the same
+//! transform, projection and texture sampling, so a frame shows the arm the
+//! phone would show.
 //!
 //! The output is raw RGBA, one row after another, top row first; convert it
 //! with `scripts/rgba-to-png.py`.
@@ -136,16 +137,15 @@ fn run(options: &Options) -> Result<(), String> {
     );
     report_box(&body, &world.collision);
 
-    let hand_assets = HandAssets::load(&HandAssets::default_directories());
+    let hand_assets = HandAssets::embedded();
     println!(
-        "hand: geometry {} ({}x{} units), texture {} ({}x{}), animation {}",
-        hand_assets.sources.geometry,
-        hand_assets.arm.cube.size[0],
-        hand_assets.arm.cube.size[1],
-        hand_assets.sources.texture,
+        "hand: bone {} pivot {:?}, box {:?} at {:?}, skin {}x{}",
+        hand_assets.arm.bone,
+        hand_assets.arm.pivot,
+        hand_assets.arm.cube.size,
+        hand_assets.arm.cube.origin,
         hand_assets.texture.width,
-        hand_assets.texture.height,
-        hand_assets.sources.animation
+        hand_assets.texture.height
     );
     let pose = match options.hand {
         Some(state) => {
@@ -166,7 +166,7 @@ fn run(options: &Options) -> Result<(), String> {
     };
 
     let view_projection = player.view_projection(options.width, options.height);
-    let projection = player.projection(options.width, options.height);
+    let projection = spady::hand::hand_projection(options.width, options.height);
     let image = if options.gpu {
         let mut renderer = Renderer::new_headless(options.width, options.height, &hand_assets)
             .map_err(|error| format!("could not start the headless renderer: {error}"))?;

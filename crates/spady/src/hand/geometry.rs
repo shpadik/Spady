@@ -145,29 +145,6 @@ pub struct ArmBox {
 }
 
 impl ArmBox {
-    /// The right arm as the vanilla player model defines it.
-    ///
-    /// Used when the geometry file is not on the device, so the hand still
-    /// appears instead of the frame being silently armless. The numbers are the
-    /// ones in Mojang's `humanoid.custom.geo.json`, whose origin sits at the
-    /// feet: the shoulder is at y 22 and the arm hangs from y 24 down to y 12.
-    #[must_use]
-    pub fn vanilla() -> Self {
-        Self {
-            bone: ARM_BONE.to_string(),
-            pivot: Vec3::new(-5.0, 22.0, 0.0),
-            cube: Cube {
-                origin: [-8.0, 12.0, -2.0],
-                size: [4.0, 12.0, 4.0],
-                uv: [40.0, 16.0],
-                rotation: [0.0; 3],
-                pivot: [0.0; 3],
-                mirror: false,
-            },
-            texture: (64.0, 64.0),
-        }
-    }
-
     /// Turns the box into triangles, positioned relative to the pivot.
     ///
     /// Rotating about the pivot is what makes a swing look like an arm rather
@@ -338,6 +315,12 @@ pub fn parse_geometry(source: &str, requested: &str) -> Result<ArmBox, String> {
 mod tests {
     use super::*;
 
+    /// The right arm as it comes out of the geometry compiled into the binary,
+    /// so these tests describe the model that ships rather than a copy of it.
+    fn arm() -> ArmBox {
+        crate::hand::HandAssets::embedded().arm
+    }
+
     /// A miniature geometry file with the arm reduced to a single box.
     const SAMPLE: &str = r#"{
         "format_version": "1.12.0",
@@ -377,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_box_is_centred_on_the_pivot_and_scaled_to_blocks() {
-        let arm = ArmBox::vanilla();
+        let arm = arm();
         let mesh = arm.mesh();
         assert_eq!(mesh.vertices.len(), 24);
         assert_eq!(mesh.indices.len(), 36);
@@ -418,12 +401,7 @@ mod tests {
             ([0.0, 0.0, -1.0], 44.0), // front
             ([0.0, 0.0, 1.0], 52.0),  // back
         ];
-        for (face, (normal, left)) in ArmBox::vanilla()
-            .mesh()
-            .vertices
-            .chunks_exact(4)
-            .zip(expected)
-        {
+        for (face, (normal, left)) in arm().mesh().vertices.chunks_exact(4).zip(expected) {
             assert_eq!(face[0].normal, normal, "{face:?}");
             let min_u = face
                 .iter()
@@ -439,7 +417,7 @@ mod tests {
 
     #[test]
     fn every_face_has_the_four_corners_of_the_box() {
-        let mesh = ArmBox::vanilla().mesh();
+        let mesh = arm().mesh();
         for face in mesh.vertices.chunks_exact(4) {
             // Each face must span two of the three axes, which means exactly one
             // component is constant across its corners.
@@ -455,12 +433,12 @@ mod tests {
 
     #[test]
     fn the_uvs_stay_inside_the_skin_texture() {
-        for vertex in ArmBox::vanilla().mesh().vertices {
+        for vertex in arm().mesh().vertices {
             assert!((0.0..=1.0).contains(&vertex.uv[0]), "{:?}", vertex.uv);
             assert!((0.0..=1.0).contains(&vertex.uv[1]), "{:?}", vertex.uv);
         }
         // The arm occupies 40..56 by 16..32 on a 64x64 skin.
-        let mesh = ArmBox::vanilla().mesh();
+        let mesh = arm().mesh();
         let left = mesh
             .vertices
             .iter()

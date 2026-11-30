@@ -18,7 +18,10 @@ pub mod render;
 mod app;
 mod logging;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+// Only the Android entry point builds a list of candidate paths.
+#[cfg(target_os = "android")]
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -161,10 +164,9 @@ fn load_and_mesh(path: &Path) -> Result<LoadedWorld, String> {
 /// Returns a message when the event loop cannot be run.
 pub fn run(
     world: Receiver<Result<LoadedWorld, String>>,
-    hand_directories: Vec<PathBuf>,
     event_loop: EventLoop<()>,
 ) -> Result<(), String> {
-    let mut app = App::new(world, hand_directories);
+    let mut app = App::new(world);
     event_loop
         .run_app(&mut app)
         .map_err(|error| format!("event loop failed: {error}"))
@@ -202,16 +204,7 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     log::info!("World candidates: {candidates:?}");
     let world = spawn_load(candidates);
 
-    // The hand's three files sit next to the `world` folder, so the activity's
-    // own data path is tried before the standard mount: a secondary user or a
-    // moved storage volume would not be at the hard-coded path.
-    let mut hand_directories = Vec::new();
-    if let Some(dir) = app.external_data_path() {
-        hand_directories.push(dir);
-    }
-    hand_directories.extend(hand::HandAssets::default_directories());
-
-    if let Err(error) = run(world, hand_directories, event_loop) {
+    if let Err(error) = run(world, event_loop) {
         log::error!("{error}");
     }
 }

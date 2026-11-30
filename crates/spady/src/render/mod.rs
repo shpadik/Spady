@@ -24,9 +24,10 @@
 //! # The first-person hand
 //!
 //! After the world, a second pass clears the depth buffer and draws the arm from
-//! [`crate::hand`] over everything else. Clearing depth is what keeps the hand
-//! in front of a wall the player is touching, and drawing it in its own pass
-//! means it shares no transform with the world.
+//! [`crate::hand`] over everything else, with depth writes disabled. Clearing
+//! depth is what keeps the hand in front of a wall the player is touching, and
+//! drawing it in its own pass means it shares no transform or projection with
+//! the world.
 //!
 //! # Frame rate
 //!
@@ -497,8 +498,9 @@ impl Renderer {
 
     /// Uploads the arm's projection and pose for the frame about to be drawn.
     ///
-    /// `projection` is the camera's perspective matrix without the view, because
-    /// the hand is already in camera space.
+    /// `projection` is [`crate::hand::hand_projection`], not the world camera's
+    /// matrix: the hand is already in camera space and has its own field of view
+    /// and near plane.
     pub fn set_hand(&mut self, projection: Mat4, pose: &Pose) {
         self.hand.set(&self.queue, projection, pose);
     }
@@ -699,8 +701,9 @@ impl Renderer {
             }
         }
 
-        // The arm is drawn after the world, with the depth buffer cleared, so it
-        // is never hidden by a block the player is standing against.
+        // The arm is drawn after the world, with the depth buffer cleared and
+        // depth writes off, so it is never hidden by a block the player is
+        // standing against.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hand pass"),

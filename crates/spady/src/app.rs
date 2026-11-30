@@ -52,7 +52,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::hand::{Animator, HandAssets};
+use crate::hand::{hand_projection, Animator, HandAssets};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
 use crate::render::{Renderer, WorldBounds};
@@ -186,10 +186,7 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(
-        world: Receiver<Result<LoadedWorld, String>>,
-        hand_directories: Vec<std::path::PathBuf>,
-    ) -> Self {
+    pub(crate) fn new(world: Receiver<Result<LoadedWorld, String>>) -> Self {
         let body = Body::new(PLACEHOLDER_POSITION);
         let eye = body.eye_position();
         Self {
@@ -203,9 +200,9 @@ impl App {
             move_touch: None,
             window: None,
             renderer: None,
-            // Loaded before the window exists: it is plain files, and doing it
-            // here means the first frame already has the hand.
-            hand: HandAssets::load(&hand_directories),
+            // Compiled into the binary and decoded before the window exists, so
+            // the first frame already has the hand.
+            hand: HandAssets::embedded(),
             animator: Animator::new(),
             accumulator: 0.0,
             jump_requested: false,
@@ -379,10 +376,10 @@ impl App {
     }
 
     fn upload_camera_for(&mut self, width: u32, height: u32) {
-        // The hand is in camera space, so it needs the projection on its own and
-        // the pose sampled for this instant.
+        // The hand is in camera space, so it needs its own projection and the
+        // pose sampled for this instant.
         let view_projection = self.player.view_projection(width, height);
-        let projection = self.player.projection(width, height);
+        let projection = hand_projection(width, height);
         let pose = self.animator.pose(&self.hand.clips);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);

@@ -15,7 +15,8 @@ glam.workspace = true
 # Progress and error records; routed to logcat on Android by `src/logging.rs`.
 log = "0.4"
 # The first-person hand is described by Mojang's own model, animation and skin
-# files, which are JSON and PNG rather than anything binary.
+# files, which are JSON and PNG rather than anything binary. They are embedded
+# in the binary with `include_str!`/`include_bytes!` (see `src/hand`).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Only PNG is needed: `hand.png` is the skin texture. Keeping the default

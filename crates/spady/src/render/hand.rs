@@ -1,20 +1,22 @@
 //! The first-person arm: skin texture, pipeline and the draw call.
 //!
 //! The hand is drawn in its own pass, after the world, with the depth buffer
-//! cleared first. That is what puts it in front of everything: an arm that
-//! clipped against a wall the player is standing against would disappear into
-//! the blockwork.
+//! cleared first and depth writes off. That is what puts it in front of
+//! everything: an arm that clipped against a wall the player is standing
+//! against would disappear into the blockwork. Depth testing stays on, so the
+//! arm's own faces still sort against each other.
 //!
 //! Its vertices are in model space and the shader places them with a matrix
-//! built on the CPU ([`model_matrix`]) and the camera's projection - no view
-//! matrix, because the arm is attached to the camera rather than to the world.
+//! built on the CPU ([`model_matrix`]) and the hand's own projection
+//! ([`crate::hand::hand_projection`]) - no view matrix, because the arm is
+//! attached to the camera rather than to the world.
 
 use std::mem::size_of;
 
 use crate::hand::{model_matrix, HandAssets, HandVertex, Pose, TextureData};
 use glam::Mat4;
 
-/// Model matrix plus the camera projection, rebuilt every frame.
+/// Model matrix plus the hand projection, rebuilt every frame.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct HandUniform {
@@ -229,7 +231,10 @@ impl HandPass {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: super::DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
+                // The pass clears depth and nothing else is drawn after the
+                // hand, so writing it back would be work with no effect. The
+                // comparison still keeps the arm's own faces sorted.
+                depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
