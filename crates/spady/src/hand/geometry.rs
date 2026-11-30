@@ -211,12 +211,14 @@ impl ArmBox {
                 (high.x, high.y, low.z),
                 (high.x, high.y, high.z),
             ],
-            // The face at the low edge of Z: the front of the skin.
+            // The face at the low edge of Z: the front of the skin. Listed from
+            // the shoulder end down, like the other faces, so the top of the
+            // texture cell lands at the shoulder instead of at the hand.
             [
-                (high.x, low.y, low.z),
-                (low.x, low.y, low.z),
                 (low.x, high.y, low.z),
                 (high.x, high.y, low.z),
+                (high.x, low.y, low.z),
+                (low.x, low.y, low.z),
             ],
             // The face at the high edge of Z: the back of the skin.
             [
