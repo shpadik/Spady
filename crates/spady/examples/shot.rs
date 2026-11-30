@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use spady::hand::{AnimState, Animator, HandAssets, Pose, TextureData};
+use spady::hand::{AnimState, Animator, HandAssets, Mesh, Pose, TextureData};
 use spady::physics::{Body, Collision};
 use spady::player::{Player, EYE_HEIGHT};
 use spady::render::{Renderer, RgbaImage, WorldBounds};
@@ -138,14 +138,22 @@ fn run(options: &Options) -> Result<(), String> {
     report_box(&body, &world.collision);
 
     let hand_assets = HandAssets::embedded();
+    let arm = &hand_assets.model.bones[hand_assets.arm];
     println!(
-        "hand: bone {} pivot {:?}, box {:?} at {:?}, skin {}x{}",
-        hand_assets.arm.bone,
-        hand_assets.arm.pivot,
-        hand_assets.arm.cube.size,
-        hand_assets.arm.cube.origin,
+        "hand: bone {} pivot {:?}, {} boxes, UV {:?}, skin {}x{}",
+        arm.name,
+        arm.pivot,
+        arm.cubes.len(),
+        arm.cubes.first().map(|cube| cube.uv),
         hand_assets.texture.width,
         hand_assets.texture.height
+    );
+    println!(
+        "hand: model texture {}x{}, eye {:?}, {} vertices in the arm's subtree",
+        hand_assets.model.texture_width,
+        hand_assets.model.texture_height,
+        hand_assets.eye(),
+        hand_assets.mesh.vertices.len()
     );
     let pose = match options.hand {
         Some(state) => {
@@ -177,9 +185,12 @@ fn run(options: &Options) -> Result<(), String> {
         renderer.render_to_rgba()?
     } else {
         println!("rasterizing {} triangles on the CPU", indices.len() / 3);
-        let hand = options.hand.map(|_| HandFrame {
-            assets: &hand_assets,
-            pose: &pose,
+        // The arm is posed on the CPU first, exactly as the renderer does, so
+        // the preview draws the code path that ships.
+        let posed = options.hand.map(|_| hand_assets.posed(&pose));
+        let hand = posed.as_ref().map(|mesh| HandFrame {
+            mesh,
+            texture: &hand_assets.texture,
             projection,
         });
         render_cpu(
@@ -254,8 +265,9 @@ fn settle(body: &mut Body, player: &mut Player, collision: &Collision, ticks: u3
 
 /// The hand to draw in a CPU frame.
 struct HandFrame<'a> {
-    assets: &'a HandAssets,
-    pose: &'a Pose,
+    /// The arm's subtree, already posed into camera space.
+    mesh: &'a Mesh,
+    texture: &'a TextureData,
     projection: Mat4,
 }
 
@@ -333,26 +345,24 @@ fn render_cpu(
     }
 }
 
-/// Draws the first-person arm the way `render/hand.wgsl` does: same transform,
-/// same projection, same texture and the same camera-space key light.
+/// Draws the first-person arm the way `render/hand.wgsl` does: same camera-space
+/// vertices, same projection, same texture and the same key light.
 fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[f32; 3]]) {
     const AMBIENT: f32 = 0.62;
 
-    let model = spady::hand::model_matrix(frame.pose, frame.assets.arm.pivot * spady::hand::UNIT);
-    let view_projection = frame.projection * model;
+    let projection = frame.projection;
     let light = Vec3::new(-0.35, 0.55, -0.75).normalize();
     // A fresh buffer: the hand's own pass clears depth before it draws.
     let mut depth = vec![0.0_f32; width * height];
 
-    for triangle in frame.assets.mesh.indices.chunks_exact(3) {
-        let corners =
-            [0_usize, 1, 2].map(|slot| frame.assets.mesh.vertices[triangle[slot] as usize]);
-        let normal = model
-            .transform_vector3(Vec3::from(corners[0].normal))
-            .normalize();
+    for triangle in frame.mesh.indices.chunks_exact(3) {
+        let corners = [0_usize, 1, 2].map(|slot| frame.mesh.vertices[triangle[slot] as usize]);
+        // The normal is already in camera space, flipped where the mirror
+        // reversed the face, so the shader's lambert is all that is left.
+        let normal = Vec3::from(corners[0].normal).normalize_or_zero();
         let shade = AMBIENT + (1.0 - AMBIENT) * normal.dot(light).max(0.0);
         let points = corners.map(|corner| ClipVertex {
-            clip: view_projection * Vec3::from(corner.position).extend(1.0),
+            clip: projection * Vec3::from(corner.position).extend(1.0),
             uv: corner.uv,
         });
 
@@ -361,7 +371,7 @@ fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[
             draw_textured_triangle(
                 [piece[0], piece[fan], piece[fan + 1]],
                 shade,
-                &frame.assets.texture,
+                frame.texture,
                 width,
                 height,
                 colour,

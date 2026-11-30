@@ -283,6 +283,11 @@ pub struct Clips {
     pub walk: Clip,
     /// The swing, layered on [`Self::base`].
     pub attack: Clip,
+    /// The bone the clips animate, spelled as the file spells it (`rightarm`).
+    ///
+    /// The geometry file spells the same bone `rightArm`, so the skeleton looks
+    /// it up without regard to case.
+    pub bone: String,
 }
 
 impl Clips {
@@ -293,6 +298,7 @@ impl Clips {
             base: Clip::neutral(),
             walk: Clip::neutral(),
             attack: Clip::neutral(),
+            bone: String::new(),
         }
     }
 
@@ -333,10 +339,13 @@ impl Clips {
                 );
                 continue;
             }
-            let Some(bone) = arm_bone(animation) else {
+            let Some((bone_name, bone)) = arm_bone(animation) else {
                 log::warn!("animation {name:?} has no right-arm channels; skipping it");
                 continue;
             };
+            if clips.bone.is_empty() {
+                clips.bone = bone_name.to_string();
+            }
             let loop_mode = animation.looping.as_ref();
             let looping = loop_mode.is_none_or(|mode| mode.loops());
             let rotation = Channel::from_raw(
@@ -454,8 +463,8 @@ fn classify(name: &str, condition: Option<&str>) -> Option<Layer> {
     None
 }
 
-/// Finds the right-arm channels on an animation.
-fn arm_bone(animation: &RawAnimation) -> Option<&RawBone> {
+/// Finds the right-arm channels on an animation, with the bone's own spelling.
+fn arm_bone(animation: &RawAnimation) -> Option<(&str, &RawBone)> {
     animation
         .bones
         .iter()
@@ -466,7 +475,7 @@ fn arm_bone(animation: &RawAnimation) -> Option<&RawBone> {
                 .iter()
                 .find(|(name, _)| name.to_ascii_lowercase().contains("arm"))
         })
-        .map(|(_, bone)| bone)
+        .map(|(name, bone)| (name.as_str(), bone))
 }
 
 /// Plays the three clips: idle, walk after a step, attack after a tap.

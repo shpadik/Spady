@@ -1,10 +1,8 @@
-// First-person hand shader. Vertices are in model space (sixteenths of a block,
-// +Y up, player facing -Z); `model` places them in camera space and `view_proj`
-// is the camera projection alone, so the arm follows the view without a world
-// transform of its own.
+// First-person hand shader. Vertices arrive already posed in camera space, in
+// blocks, so the only transform left is the hand's own projection: there is no
+// model or view matrix here, and the arm follows the eye without one.
 
 struct Hand {
-    model: mat4x4<f32>,
     view_proj: mat4x4<f32>,
 };
 
@@ -37,11 +35,12 @@ const AMBIENT: f32 = 0.62;
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let model_position = hand.model * vec4<f32>(in.position, 1.0);
-    out.clip_position = hand.view_proj * model_position;
+    out.clip_position = hand.view_proj * vec4<f32>(in.position, 1.0);
     out.uv = in.uv;
 
-    let normal = normalize((hand.model * vec4<f32>(in.normal, 0.0)).xyz);
+    // The normal is in camera space too, and the CPU has already negated it
+    // where the model-to-view mirror reversed the face.
+    let normal = normalize(in.normal);
     let lambert = max(dot(normal, normalize(LIGHT_DIRECTION)), 0.0);
     out.shade = AMBIENT + (1.0 - AMBIENT) * lambert;
     return out;

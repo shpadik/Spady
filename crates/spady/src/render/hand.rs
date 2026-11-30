@@ -6,21 +6,24 @@
 //! against would disappear into the blockwork. Depth testing stays on, so the
 //! arm's own faces still sort against each other.
 //!
-//! Its vertices are in model space and the shader places them with a matrix
-//! built on the CPU ([`model_matrix`]) and the hand's own projection
-//! ([`crate::hand::hand_projection`]) - no view matrix, because the arm is
-//! attached to the camera rather than to the world.
+//! The vertices arrive already posed. [`crate::hand::HandAssets::pose_into`] runs
+//! the bone transforms on the CPU - there are only a few dozen vertices - and
+//! this module just uploads them. Nothing here knows what an arm is: the shader
+//! sees camera-space positions and the hand projection, so the geometry, the
+//! skin's UVs and the animation stay entirely in the loaded files.
 
 use std::mem::size_of;
 
-use crate::hand::{model_matrix, HandAssets, HandVertex, Pose, TextureData, UNIT};
+use crate::hand::{HandAssets, HandVertex, Mesh, Pose, TextureData};
 use glam::Mat4;
 
-/// Model matrix plus the hand projection, rebuilt every frame.
+/// The hand projection, rewritten every frame.
+///
+/// There is no model matrix: the arm is posed into camera space on the CPU, so
+/// the only transform left to apply is the projection.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct HandUniform {
-    model: [[f32; 4]; 4],
     view_proj: [[f32; 4]; 4],
 }
 
@@ -116,12 +119,20 @@ pub(crate) struct HandPass {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Rewritten every frame with the posed vertices, in camera space.
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    /// The arm's rotation origin, in blocks, so a pose turns the arm about its
-    /// shoulder instead of about the corner of its box.
-    pivot: glam::Vec3,
+    /// The skeleton, kept so a frame's pose can be evaluated here.
+    model: crate::hand::Model,
+    /// The arm's rest mesh, in model space.
+    mesh: Mesh,
+    /// Model space to camera space: the eye, the mirror and the framing.
+    view: Mat4,
+    /// The bone the animation clips drive, when the files name one.
+    animated: Option<usize>,
+    /// Scratch for the posed vertices, reused so a frame does not allocate.
+    posed: Mesh,
 }
 
 impl HandPass {
@@ -141,7 +152,6 @@ impl HandPass {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("hand uniform"),
                 contents: bytemuck::bytes_of(&HandUniform {
-                    model: Mat4::IDENTITY.to_cols_array_2d(),
                     view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -257,24 +267,21 @@ impl HandPass {
             cache: None,
         });
 
-        let vertices: &[u8] = if assets.mesh.vertices.is_empty() {
-            &[0_u8; size_of::<HandVertex>()]
-        } else {
-            bytemuck::cast_slice(&assets.mesh.vertices)
-        };
+        // The buffer is sized for the arm's subtree and rewritten per frame, so
+        // a pose that moves the arm costs one small copy rather than a new
+        // buffer.
+        let vertex_bytes = (assets.mesh.vertices.len().max(1) * size_of::<HandVertex>()) as u64;
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hand vertices"),
+            size: vertex_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let indices: &[u8] = if assets.mesh.indices.is_empty() {
             &[0_u8; 4]
         } else {
             bytemuck::cast_slice(&assets.mesh.indices)
         };
-        let vertex_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("hand vertices"),
-                contents: vertices,
-                usage: wgpu::BufferUsages::VERTEX,
-            },
-        );
         let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -299,21 +306,38 @@ impl HandPass {
             vertex_buffer,
             index_buffer,
             index_count: assets.mesh.indices.len() as u32,
-            pivot: assets.arm.pivot * UNIT,
+            model: assets.model.clone(),
+            mesh: assets.mesh.clone(),
+            view: assets.view(),
+            animated: assets.model.bone(&assets.clips.bone),
+            posed: Mesh::default(),
         }
     }
 
-    /// Uploads the pose for this frame.
-    pub(crate) fn set(&self, queue: &wgpu::Queue, projection: Mat4, pose: &Pose) {
-        let model = model_matrix(pose, self.pivot);
+    /// Poses the arm for this frame and uploads the result.
+    ///
+    /// `projection` is [`crate::hand::hand_projection`], not the world camera's
+    /// matrix: the hand has its own field of view and near plane.
+    pub(crate) fn set(&mut self, queue: &wgpu::Queue, projection: Mat4, pose: &Pose) {
         queue.write_buffer(
             &self.uniform,
             0,
             bytemuck::bytes_of(&HandUniform {
-                model: model.to_cols_array_2d(),
                 view_proj: projection.to_cols_array_2d(),
             }),
         );
+
+        // Pose into camera space, then copy. The mesh is the arm's subtree only,
+        // so the head and body never enter the frame.
+        self.mesh
+            .pose_into(&self.model, self.view, pose, self.animated, &mut self.posed);
+        if !self.posed.vertices.is_empty() {
+            queue.write_buffer(
+                &self.vertex_buffer,
+                0,
+                bytemuck::cast_slice(&self.posed.vertices),
+            );
+        }
     }
 
     /// Draws the hand into an already-started pass.
@@ -349,8 +373,8 @@ mod tests {
     }
 
     #[test]
-    fn the_hand_uniform_is_two_matrices() {
-        assert_eq!(size_of::<HandUniform>(), 128);
+    fn the_hand_uniform_is_one_matrix() {
+        assert_eq!(size_of::<HandUniform>(), 64);
         assert_eq!(size_of::<HandVertex>(), 32);
     }
 }

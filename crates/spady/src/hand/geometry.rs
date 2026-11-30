@@ -1,64 +1,68 @@
-//! Reading `humanoid.custom.geo.json` and turning the right arm into a box.
+//! Bedrock geometry, read from `humanoid.geo.json` exactly as Mojang ships it.
 //!
-//! Bedrock models are JSON: a list of bones, each with a pivot and a list of
-//! boxes. The first-person hand only needs one of them, `rightArm`, so the
-//! document is parsed into exactly the fields that describe that box and the
-//! rest is ignored. That keeps the type definitions small and means an
-//! unfamiliar field in a newer file cannot stop the hand from loading.
+//! Nothing about the arm is written down twice. The bones, their pivots, the
+//! boxes, their sizes, their `uv` origins, their `inflate` values and even the
+//! texture size all come out of the document; the code here only knows the
+//! *format*, not the arm.
 //!
-//! # Units
+//! # Units and space
 //!
-//! Every number in a Bedrock model is in sixteenths of a block, and the model
-//! space has `+Y` up and the player facing `-Z`, which is the same space the
-//! world uses. Positions are therefore divided by [`UNIT`] once, here, so the
-//! rest of the renderer works in blocks.
+//! Bedrock models are measured in sixteenths of a block, so 16 units make one
+//! block; [`UNIT`] is the only conversion the renderer needs. Model space is
+//! `+Y` up, `+Z` south (the way the model faces), `+X` west: the player's right
+//! arm therefore has a negative `x` pivot, exactly as the file says.
 //!
-//! # UV layout
+//! # Rotations
 //!
-//! The right arm's cells in the 64x64 skin are written out face by face in
-//! [`FACE_UVS`]: `u` 40..56 and `v` 16..32, the cross every Bedrock and
-//! Minecraft skin paints an arm in. They are not computed from the box's `uv`,
-//! so each face is known to sample its own cell - the front of the arm gets the
-//! front of the sleeve, the hand gets the hand - and no edit to the geometry file
-//! can rescale or shuffle them into a smear.
+//! A bone turns about its own `pivot`, and so does a cube about its own. Both
+//! use Bedrock's `Z-Y-X` order: the `x` angle is applied first, then `y`, then
+//! `z`. Degrees are converted to radians once, here, so the animation values can
+//! stay exactly as the file wrote them.
+//!
+//! The angles are read in the file's own mirrored space. Model space runs `x`
+//! the opposite way to the world the model is drawn in (Blockbench negates `x`
+//! on export for exactly this reason), and a mirror reverses the sense of any
+//! rotation whose axis lies in the mirrored plane. In the drawing space the
+//! product is therefore `Rz(-z) * Ry(y) * Rx(-x)` - see [`rotation`].
+//!
+//! # Box UV
+//!
+//! Bedrock skins are not UV-mapped per face. A box declares one `uv` origin and
+//! the six faces are unfolded from it in the standard cross:
+//!
+//! ```text
+//!            +----+----+
+//!            | up |down|
+//!   +----+----+----+----+
+//!   |west|north|east|south|
+//!   +----+----+----+----+
+//! ```
+//!
+//! [`box_uv`] computes that layout from the box's size and the geometry's
+//! `texture_width`/`texture_height`, so a 64x64 skin and a 128x128 skin both map
+//! one to one. Each face then gets its texture upright and unmirrored when seen
+//! from outside, with the bottom face laid out as Bedrock does - mirrored left
+//! to right against the top.
+
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Mat3, Mat4, Vec3};
 use serde::Deserialize;
 
-/// One model unit, in blocks.
+use super::animation::Pose;
+
+/// One Bedrock model unit, in blocks: sixteen units make a block.
 pub const UNIT: f32 = 1.0 / 16.0;
 
 /// The bone the first-person hand is drawn from.
 pub const ARM_BONE: &str = "rightArm";
 
-/// The right arm's six cells in the skin, in texels, in the order of the faces
-/// in [`ArmBox::mesh`]: `-X`, `+X`, `-Y`, `+Y`, `-Z` (front), `+Z` (back).
-///
-/// These are the exact coordinates of the right arm on a 64x64 skin - the
-/// texture's arm cross at `u` 40..56, `v` 16..32 - written out rather than
-/// derived so a face cannot be mapped to a neighbour's cell and the vertical
-/// stretch of the arm cannot be turned into a smear.
-const FACE_UVS: [(f32, f32, f32, f32); 6] = [
-    // -X, the side away from the body
-    (48.0, 20.0, 52.0, 32.0),
-    // +X, the side facing the body
-    (40.0, 20.0, 44.0, 32.0),
-    // -Y, the bottom of the arm, where the hand is
-    (48.0, 16.0, 52.0, 20.0),
-    // +Y, the top of the arm, at the shoulder
-    (44.0, 16.0, 48.0, 20.0),
-    // -Z, the front of the arm
-    (44.0, 20.0, 48.0, 32.0),
-    // +Z, the back of the arm
-    (52.0, 20.0, 56.0, 32.0),
-];
-
-/// A vertex of the hand box.
+/// A vertex of a Bedrock box after meshing.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct HandVertex {
-    /// Position relative to the bone's pivot, in blocks.
+    /// Position in model units, in model space.
     pub position: [f32; 3],
     /// Outward normal, in model space.
     pub normal: [f32; 3],
@@ -66,419 +70,549 @@ pub struct HandVertex {
     pub uv: [f32; 2],
 }
 
-/// A meshed bone: the arm as six quads.
+/// A run of vertices that belongs to one bone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshPart {
+    /// Index into [`Model::bones`].
+    pub bone: usize,
+    /// First vertex of the run.
+    pub first_vertex: usize,
+    /// Number of vertices in the run.
+    pub vertex_count: usize,
+}
+
+/// The meshed boxes of a subtree of bones, in model space.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct HandMesh {
-    /// Vertices, four per face.
+pub struct Mesh {
+    /// Four vertices per face.
     pub vertices: Vec<HandVertex>,
     /// Two triangles per face.
     pub indices: Vec<u32>,
+    /// Which bone each run of vertices belongs to.
+    pub parts: Vec<MeshPart>,
 }
 
-/// The whole geometry document, cut down to the parts a box needs.
+impl Mesh {
+    /// Transforms every part into view space for `pose`.
+    ///
+    /// `animated` names the bone the pose belongs to; every other bone keeps the
+    /// rotation and position the geometry file gives it. `view` is the
+    /// camera-space transform, [`crate::hand::HandAssets::view`].
+    ///
+    /// `out` is reused: a frame's worth of arm is under a hundred vertices, and
+    /// reallocating them every frame would be the largest cost of drawing the
+    /// hand.
+    pub fn pose_into(
+        &self,
+        model: &Model,
+        view: Mat4,
+        pose: &Pose,
+        animated: Option<usize>,
+        out: &mut Self,
+    ) {
+        out.vertices.clear();
+        out.vertices.extend_from_slice(&self.vertices);
+        out.indices.clear();
+        out.indices.extend_from_slice(&self.indices);
+        out.parts.clear();
+        out.parts.extend_from_slice(&self.parts);
+
+        for part in &self.parts {
+            let transform = view * model.bone_transform(part.bone, animated, pose);
+            let linear = Mat3::from_mat4(transform);
+            // The camera looks along `-Z` while the model faces `+Z`, so the
+            // view mirrors it; a mirrored solid's outward normal is the negated
+            // image of the original one.
+            let flip = if transform.determinant() < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let run = part.first_vertex..part.first_vertex + part.vertex_count;
+            for vertex in &mut out.vertices[run] {
+                vertex.position = transform
+                    .transform_point3(Vec3::from(vertex.position))
+                    .to_array();
+                let normal = linear * Vec3::from(vertex.normal) * flip;
+                vertex.normal = normal.normalize_or_zero().to_array();
+            }
+        }
+    }
+}
+
+/// A rectangle of the skin, in texels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvRect {
+    /// Corner with the smaller `u` and `v`.
+    pub min: [f32; 2],
+    /// Corner with the larger `u` and `v`.
+    pub max: [f32; 2],
+}
+
+/// The box-UV layout, in texels.
+///
+/// The order is the one [`Model::mesh`] emits: north (`-Z`, the face), south
+/// (`+Z`), west (`-X`), east (`+X`), up (`+Y`), down (`-Y`).
+///
+/// `size` is the box's size *before* `inflate`, because that is what Bedrock
+/// lays the texture out against; inflate grows the geometry, not the cells.
+#[must_use]
+pub fn box_uv(uv: [f32; 2], size: Vec3) -> [UvRect; 6] {
+    let [u, v] = uv;
+    let (dx, dy, dz) = (size.x, size.y, size.z);
+    let rect = |u0: f32, v0: f32, u1: f32, v1: f32| UvRect {
+        min: [u0, v0],
+        max: [u1, v1],
+    };
+    [
+        // north: the front of the model
+        rect(u + dz, v + dz, u + dz + dx, v + dz + dy),
+        // south: the back
+        rect(u + dz + dx + dz, v + dz, u + dz + dx + dz + dx, v + dz + dy),
+        // west: the side at the low x edge
+        rect(u, v + dz, u + dz, v + dz + dy),
+        // east: the side at the high x edge
+        rect(u + dz + dx, v + dz, u + dz + dx + dz, v + dz + dy),
+        // up: the top of the box
+        rect(u + dz, v, u + dz + dx, v + dz),
+        // down: the bottom, laid out as the top mirrored left to right
+        rect(u + dz + dx, v, u + dz + dx + dx, v + dz),
+    ]
+}
+
+/// One of a box's six faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    North,
+    South,
+    West,
+    East,
+    Up,
+    Down,
+}
+
+impl Face {
+    /// All six, in the order [`box_uv`] returns its rectangles.
+    const ALL: [Self; 6] = [
+        Self::North,
+        Self::South,
+        Self::West,
+        Self::East,
+        Self::Up,
+        Self::Down,
+    ];
+
+    /// The outward normal in model space.
+    fn normal(self) -> Vec3 {
+        match self {
+            Self::North => Vec3::NEG_Z,
+            Self::South => Vec3::Z,
+            Self::West => Vec3::NEG_X,
+            Self::East => Vec3::X,
+            Self::Up => Vec3::Y,
+            Self::Down => Vec3::NEG_Y,
+        }
+    }
+
+    /// The direction texture `u` grows along: the viewer's right, seen from
+    /// outside the face.
+    fn right(self) -> Vec3 {
+        match self {
+            Self::North => Vec3::NEG_X,
+            Self::South => Vec3::X,
+            Self::West => Vec3::Z,
+            Self::East => Vec3::NEG_Z,
+            // Looking down on the top, the model's back (`+Z`) is up the
+            // texture, so `u` grows towards the model's west edge.
+            Self::Up => Vec3::NEG_X,
+            Self::Down => Vec3::X,
+        }
+    }
+
+    /// The direction texture `v` grows along, i.e. down the image.
+    fn down(self) -> Vec3 {
+        match self {
+            Self::North | Self::South | Self::West | Self::East => Vec3::NEG_Y,
+            // On the top and bottom the texture is turned a quarter turn: `v`
+            // grows towards the model's front.
+            Self::Up | Self::Down => Vec3::NEG_Z,
+        }
+    }
+}
+
+/// A box attached to a bone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cube {
+    /// Corner with the smallest coordinates, before inflate, in model units.
+    pub origin: Vec3,
+    /// Extent along each axis, before inflate, in model units.
+    pub size: Vec3,
+    /// Top-left corner of the box's texture entry, in texels.
+    pub uv: [f32; 2],
+    /// How far the box grows on every side, in model units.
+    pub inflate: f32,
+    /// Rotation about [`Self::pivot`], in degrees.
+    pub rotation: Vec3,
+    /// Origin of the box's own rotation; the box centre when the file omits it.
+    pub pivot: Vec3,
+    /// Whether the texture is mirrored left to right.
+    pub mirror: bool,
+}
+
+/// One bone: where it turns from, and the boxes attached to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bone {
+    /// Bone name, e.g. `rightArm`.
+    pub name: String,
+    /// Index of the parent bone, when the file names one that exists.
+    pub parent: Option<usize>,
+    /// Rotation origin, in model units.
+    pub pivot: Vec3,
+    /// Rest rotation about the pivot, in degrees.
+    pub rotation: Vec3,
+    /// Boxes belonging to this bone.
+    pub cubes: Vec<Cube>,
+}
+
+/// A whole model, exactly as the geometry file describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    /// The model's identifier, e.g. `geometry.humanoid.custom`.
+    pub identifier: String,
+    /// Width of the texture the UVs are measured against, in pixels.
+    pub texture_width: f32,
+    /// Height of the texture the UVs are measured against, in pixels.
+    pub texture_height: f32,
+    /// Bones, in file order, with parents resolved to indices.
+    pub bones: Vec<Bone>,
+    /// Lowercased name to bone index.
+    lookup: HashMap<String, usize>,
+}
+
+impl Model {
+    /// Parses a geometry document, keeping every bone and box in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the document is not a Bedrock geometry file, has
+    /// no model in it, or has no usable bone at all.
+    pub fn parse(source: &str) -> Result<Self, String> {
+        // Mojang's files carry `//` comments, which strict JSON does not allow.
+        let cleaned = super::strip_comments(source);
+        let file: GeometryFile = serde_json::from_str(&cleaned)
+            .map_err(|error| format!("geometry is not valid JSON: {error}"))?;
+        let entry = file
+            .geometry
+            .into_iter()
+            .next()
+            .ok_or("the geometry file contains no models")?;
+
+        let texture_width = entry.description.texture_width.unwrap_or(64.0);
+        let texture_height = entry.description.texture_height.unwrap_or(64.0);
+        if !(texture_width > 0.0 && texture_height > 0.0) {
+            return Err(format!(
+                "the geometry declares an empty texture: {texture_width}x{texture_height}"
+            ));
+        }
+
+        let bone_inflate = entry.inflate.unwrap_or(0.0);
+        let mut bones = Vec::with_capacity(entry.bones.len());
+        let mut parents = Vec::with_capacity(entry.bones.len());
+        for raw in entry.bones {
+            let pivot = Vec3::from(raw.pivot);
+            let mut cubes = Vec::with_capacity(raw.cubes.len());
+            for cube in raw.cubes {
+                let size = Vec3::from(cube.size).max(Vec3::ZERO);
+                cubes.push(Cube {
+                    origin: Vec3::from(cube.origin),
+                    size,
+                    uv: cube.uv.unwrap_or([0.0, 0.0]),
+                    inflate: cube.inflate.unwrap_or(raw.inflate.unwrap_or(bone_inflate)),
+                    rotation: Vec3::from(cube.rotation),
+                    // Bedrock turns a cube about its centre when it names no
+                    // pivot of its own.
+                    pivot: cube
+                        .pivot
+                        .map(Vec3::from)
+                        .unwrap_or(Vec3::from(cube.origin) + size * 0.5),
+                    mirror: cube.mirror,
+                });
+            }
+            parents.push(raw.parent);
+            bones.push(Bone {
+                name: raw.name,
+                parent: None,
+                pivot,
+                rotation: Vec3::from(raw.rotation),
+                cubes,
+            });
+        }
+
+        let mut lookup = HashMap::with_capacity(bones.len());
+        for (index, bone) in bones.iter().enumerate() {
+            lookup.insert(bone.name.to_ascii_lowercase(), index);
+        }
+        for (index, parent) in parents.into_iter().enumerate() {
+            // An unknown parent degrades to a root, so a model that references a
+            // bone it does not have still draws.
+            let resolved = parent
+                .as_deref()
+                .and_then(|name| lookup.get(&name.to_ascii_lowercase()).copied())
+                .filter(|parent| *parent != index);
+            bones[index].parent = resolved;
+        }
+
+        if !bones.iter().any(|bone| !bone.cubes.is_empty()) {
+            return Err("the geometry file contains no boxes".to_string());
+        }
+
+        Ok(Self {
+            identifier: entry.description.identifier,
+            texture_width,
+            texture_height,
+            bones,
+            lookup,
+        })
+    }
+
+    /// The index of the bone called `name`, ignoring case.
+    ///
+    /// Geometry files spell bones `rightArm` and animation files spell them
+    /// `rightarm`, so the comparison has to ignore case.
+    #[must_use]
+    pub fn bone(&self, name: &str) -> Option<usize> {
+        self.lookup.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// `root` and every bone below it, parents first.
+    #[must_use]
+    pub fn subtree(&self, root: usize) -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut stack = vec![root];
+        while let Some(index) = stack.pop() {
+            order.push(index);
+            // Children are pushed in reverse so the walk keeps file order.
+            for (child, bone) in self.bones.iter().enumerate().rev() {
+                if bone.parent == Some(index) {
+                    stack.push(child);
+                }
+            }
+        }
+        order
+    }
+
+    /// The transform that takes a point of `bone`'s space to model space.
+    ///
+    /// The chain from the root multiplies down, so rotating the shoulder carries
+    /// the sleeve and the item with it. `pose` is applied to `animated` and to
+    /// nothing else: Bedrock has no per-bone pose in these files, and the model's
+    /// own `rotation` is added to the animation's, which is how a keyframe that
+    /// says `0` leaves a bone at its rest angle.
+    #[must_use]
+    pub fn bone_transform(&self, bone: usize, animated: Option<usize>, pose: &Pose) -> Mat4 {
+        self.bone_transform_at(bone, animated, pose, 0)
+    }
+
+    fn bone_transform_at(
+        &self,
+        bone: usize,
+        animated: Option<usize>,
+        pose: &Pose,
+        depth: usize,
+    ) -> Mat4 {
+        let parent = self.bones[bone]
+            .parent
+            // A malformed file can contain a parent cycle; after a few levels
+            // stop walking and treat the bone as a root rather than hanging.
+            .filter(|_| depth < 32)
+            .map(|parent| self.bone_transform_at(parent, animated, pose, depth + 1))
+            .unwrap_or(Mat4::IDENTITY);
+        parent * self.local_transform(bone, animated, pose)
+    }
+
+    /// One bone's own transform: position, rotation and scale about its pivot.
+    fn local_transform(&self, bone: usize, animated: Option<usize>, pose: &Pose) -> Mat4 {
+        let entry = &self.bones[bone];
+        let pose = if animated == Some(bone) {
+            *pose
+        } else {
+            Pose::default()
+        };
+        let pivot = entry.pivot;
+        Mat4::from_translation(pivot + pose.position)
+            * rotation(entry.rotation + pose.rotation)
+            * Mat4::from_scale(pose.scale)
+            * Mat4::from_translation(-pivot)
+    }
+}
+
+/// `Rz(-z) * Ry(y) * Rx(-x)`, Bedrock's `Z-Y-X` order in the space the model is
+/// drawn in.
+///
+/// The `x` angle is applied to a vector first, then `y`, then `z`, which is what
+/// a Bedrock model means by writing the angles in `[x, y, z]` order.
+///
+/// The two negated axes are the model's own mirror. Bedrock geometry is authored
+/// with `x` running opposite to the world it is rendered in, so a positive `x`
+/// angle turns a model the other way round once it is drawn; negating `x` and
+/// `z` is that mirror applied to the rotation, and it is the convention
+/// Blockbench uses when it loads a Bedrock model. Without it a hanging arm given
+/// `x: 95` swings backwards into the camera instead of forwards, which is the
+/// first thing this module got wrong.
+#[must_use]
+pub fn rotation(degrees: Vec3) -> Mat4 {
+    Mat4::from_rotation_z(-degrees.z.to_radians())
+        * Mat4::from_rotation_y(degrees.y.to_radians())
+        * Mat4::from_rotation_x(-degrees.x.to_radians())
+}
+
+impl Model {
+    /// Meshes `root` and every bone below it.
+    ///
+    /// Vertices stay in model space and in model units; [`Mesh::pose_into`] puts
+    /// them in front of the camera.
+    #[must_use]
+    pub fn mesh(&self, root: usize) -> Mesh {
+        let mut mesh = Mesh::default();
+        for bone in self.subtree(root) {
+            let first_vertex = mesh.vertices.len();
+            for cube in &self.bones[bone].cubes {
+                self.push_cube(cube, &mut mesh);
+            }
+            if mesh.vertices.len() > first_vertex {
+                mesh.parts.push(MeshPart {
+                    bone,
+                    first_vertex,
+                    vertex_count: mesh.vertices.len() - first_vertex,
+                });
+            }
+        }
+        mesh
+    }
+
+    /// Emits one box: six quads, UV-unfolded from its own `uv` origin.
+    fn push_cube(&self, cube: &Cube, mesh: &mut Mesh) {
+        // `inflate` grows the box on both sides of every axis, but the texture
+        // layout is the one the uninflated size describes: that is how the
+        // second skin layer (sleeves, jacket, hat) reuses the same cross with
+        // slightly larger geometry.
+        let min = cube.origin - Vec3::splat(cube.inflate);
+        let max = cube.origin + cube.size + Vec3::splat(cube.inflate);
+        let half = (max - min) * 0.5;
+        let centre = (min + max) * 0.5;
+        let cube_rotation = rotation(cube.rotation);
+        let rects = box_uv(cube.uv, cube.size);
+        if cube.mirror {
+            log::warn!(
+                "a cube is mirrored; the texture is used unmirrored ({:?})",
+                cube.uv
+            );
+        }
+
+        for (face, rect) in Face::ALL.into_iter().zip(rects) {
+            let normal = face.normal();
+            let right = face.right();
+            let down = face.down();
+            // Half the box along the face's own axes, so each corner sits on the
+            // right edge of the box.
+            let along_right = half.dot(right.abs());
+            let along_down = half.dot(down.abs());
+            let face_centre = centre + normal * half.dot(normal.abs());
+            let corners = [
+                face_centre - right * along_right - down * along_down,
+                face_centre + right * along_right - down * along_down,
+                face_centre + right * along_right + down * along_down,
+                face_centre - right * along_right + down * along_down,
+            ];
+            let uvs = [
+                [rect.min[0], rect.min[1]],
+                [rect.max[0], rect.min[1]],
+                [rect.max[0], rect.max[1]],
+                [rect.min[0], rect.max[1]],
+            ];
+
+            let base = mesh.vertices.len() as u32;
+            for (corner, uv) in corners.into_iter().zip(uvs) {
+                // A cube can turn about its own pivot, inside its bone.
+                let position = cube.pivot + cube_rotation.transform_vector3(corner - cube.pivot);
+                mesh.vertices.push(HandVertex {
+                    position: position.to_array(),
+                    normal: cube_rotation
+                        .transform_vector3(normal)
+                        .normalize_or_zero()
+                        .to_array(),
+                    uv: [uv[0] / self.texture_width, uv[1] / self.texture_height],
+                });
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+}
+
+/// The geometry document, cut down to the parts a box needs.
 #[derive(Debug, Deserialize)]
-pub struct GeometryFile {
-    /// Bedrock format version, kept for logging.
-    #[serde(default)]
-    pub format_version: String,
-    /// Models in this file.
+struct GeometryFile {
     #[serde(rename = "minecraft:geometry")]
-    pub geometry: Vec<GeometryEntry>,
+    geometry: Vec<GeometryEntry>,
 }
 
 /// One model inside a geometry file.
 #[derive(Debug, Deserialize)]
-pub struct GeometryEntry {
-    /// Identifier, texture size and bounds.
-    pub description: Description,
-    /// The bones that make up the model.
+struct GeometryEntry {
+    description: Description,
+    /// Inflate applied to every box on the model, when the file sets one.
     #[serde(default)]
-    pub bones: Vec<Bone>,
+    inflate: Option<f32>,
+    #[serde(default)]
+    bones: Vec<RawBone>,
 }
 
 /// Metadata about a model.
 #[derive(Debug, Deserialize)]
-pub struct Description {
-    /// The model's identifier, e.g. `geometry.humanoid.custom`.
+struct Description {
     #[serde(default)]
-    pub identifier: String,
-    /// Width of the texture the UVs are measured against, in pixels.
-    #[serde(default = "default_texture_size")]
-    pub texture_width: f32,
-    /// Height of the texture the UVs are measured against, in pixels.
-    #[serde(default = "default_texture_size")]
-    pub texture_height: f32,
+    identifier: String,
+    /// Width of the texture the UVs are measured against.
+    #[serde(default)]
+    texture_width: Option<f32>,
+    /// Height of the texture the UVs are measured against.
+    #[serde(default)]
+    texture_height: Option<f32>,
 }
 
-fn default_texture_size() -> f32 {
-    64.0
-}
-
-/// One bone: where it rotates from, and the boxes attached to it.
+/// One bone as the file writes it.
 #[derive(Debug, Deserialize)]
-pub struct Bone {
-    /// Bone name, e.g. `rightArm`.
-    pub name: String,
-    /// Parent bone, which is ignored: only the arm's own box is drawn.
+struct RawBone {
+    name: String,
     #[serde(default)]
-    pub parent: Option<String>,
-    /// Rotation origin of the bone, in model units.
+    parent: Option<String>,
     #[serde(default)]
-    pub pivot: [f32; 3],
-    /// Rest rotation of the bone, in degrees.
+    pivot: [f32; 3],
     #[serde(default)]
-    pub rotation: [f32; 3],
-    /// Boxes belonging to this bone.
+    rotation: [f32; 3],
+    /// Inflate applied to every box on this bone.
     #[serde(default)]
-    pub cubes: Vec<Cube>,
+    inflate: Option<f32>,
+    #[serde(default)]
+    cubes: Vec<RawCube>,
 }
 
-/// One box on a bone.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Cube {
-    /// Corner of the box with the smallest coordinates, in model units.
-    pub origin: [f32; 3],
-    /// Extent of the box along each axis, in model units.
-    pub size: [f32; 3],
-    /// Top-left corner of the box's texture entry, in pixels.
+/// One box as the file writes it.
+#[derive(Debug, Deserialize)]
+struct RawCube {
+    origin: [f32; 3],
+    size: [f32; 3],
+    /// Top-left corner of the box's box-UV entry, in texels.
     #[serde(default)]
-    pub uv: [f32; 2],
-    /// Rotation of the box about its own pivot, in degrees.
+    uv: Option<[f32; 2]>,
+    /// How far the box grows on every side.
     #[serde(default)]
-    pub rotation: [f32; 3],
-    /// Origin of the box's own rotation.
+    inflate: Option<f32>,
     #[serde(default)]
-    pub pivot: [f32; 3],
-    /// Whether the texture is mirrored, which this renderer does not support.
+    rotation: [f32; 3],
     #[serde(default)]
-    pub mirror: bool,
-}
-
-/// The arm, ready to be meshed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ArmBox {
-    /// Name of the bone it came from.
-    pub bone: String,
-    /// Rotation origin, in model units.
-    pub pivot: Vec3,
-    /// The box itself.
-    pub cube: Cube,
-    /// Texture the UVs are measured against.
-    pub texture: (f32, f32),
-}
-
-impl ArmBox {
-    /// Turns the box into triangles, positioned relative to the pivot.
-    ///
-    /// Rotating about the pivot is what makes a swing look like an arm rather
-    /// than a box spinning around its middle, so the pivot is subtracted here
-    /// and the animation matrices never need to know about it.
-    #[must_use]
-    pub fn mesh(&self) -> HandMesh {
-        let size = Vec3::from(self.cube.size);
-        let origin = Vec3::from(self.cube.origin) - self.pivot;
-        // Corner positions in blocks, relative to the pivot.
-        let low = origin * UNIT;
-        let high = (origin + size) * UNIT;
-        if self.cube.mirror {
-            log::warn!("the arm cube is mirrored; the texture is used unmirrored");
-        }
-
-        let (texture_width, texture_height) = self.texture;
-        // Corners of each face, in the order the layout above assigns UVs to.
-        let faces = [
-            [
-                (low.x, high.y, low.z),
-                (low.x, high.y, high.z),
-                (low.x, low.y, high.z),
-                (low.x, low.y, low.z),
-            ],
-            [
-                (high.x, high.y, high.z),
-                (high.x, high.y, low.z),
-                (high.x, low.y, low.z),
-                (high.x, low.y, high.z),
-            ],
-            [
-                (low.x, low.y, low.z),
-                (low.x, low.y, high.z),
-                (high.x, low.y, high.z),
-                (high.x, low.y, low.z),
-            ],
-            [
-                (low.x, high.y, high.z),
-                (low.x, high.y, low.z),
-                (high.x, high.y, low.z),
-                (high.x, high.y, high.z),
-            ],
-            // The face at the low edge of Z: the front of the skin. Listed from
-            // the shoulder end down, like the other faces, so the top of the
-            // texture cell lands at the shoulder instead of at the hand.
-            [
-                (low.x, high.y, low.z),
-                (high.x, high.y, low.z),
-                (high.x, low.y, low.z),
-                (low.x, low.y, low.z),
-            ],
-            // The face at the high edge of Z: the back of the skin.
-            [
-                (high.x, high.y, high.z),
-                (low.x, high.y, high.z),
-                (low.x, low.y, high.z),
-                (high.x, low.y, high.z),
-            ],
-        ];
-        const NORMALS: [[f32; 3]; 6] = [
-            [-1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, -1.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [0.0, 0.0, 1.0],
-        ];
-
-        let mut vertices = Vec::with_capacity(24);
-        let mut indices = Vec::with_capacity(36);
-        for (face, (cell, corners)) in FACE_UVS.iter().zip(faces).enumerate() {
-            let (left, top, right, bottom) = *cell;
-            // The cells are in texels of the 64x64 skin, so normalise against
-            // the texture the geometry declares.
-            let left = left / texture_width;
-            let top = top / texture_height;
-            let right = right / texture_width;
-            let bottom = bottom / texture_height;
-            let uvs = [[left, top], [right, top], [right, bottom], [left, bottom]];
-            let base = vertices.len() as u32;
-            for (corner, uv) in corners.into_iter().zip(uvs) {
-                vertices.push(HandVertex {
-                    position: [corner.0, corner.1, corner.2],
-                    normal: NORMALS[face],
-                    uv,
-                });
-            }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        HandMesh { vertices, indices }
-    }
-}
-
-/// Parses a geometry document and picks the arm out of it.
-///
-/// `requested` is the bone to use; when it is not in the file the first bone
-/// with `arm` in its name is taken instead, so a file that renames the bone
-/// still works.
-///
-/// # Errors
-///
-/// Returns a message when the document has no model, or the model has no bone
-/// with a box on it.
-pub fn parse_geometry(source: &str, requested: &str) -> Result<ArmBox, String> {
-    // Mojang's files carry `//` comments, which strict JSON does not allow.
-    let cleaned = super::strip_comments(source);
-    let file: GeometryFile = serde_json::from_str(&cleaned)
-        .map_err(|error| format!("geometry is not valid JSON: {error}"))?;
-    let entry = file
-        .geometry
-        .first()
-        .ok_or("the geometry file contains no models")?;
-
-    let matches = |bone: &Bone| bone.name.eq_ignore_ascii_case(requested);
-    let fallback = |bone: &Bone| bone.name.to_ascii_lowercase().contains("arm");
-    let bone = entry
-        .bones
-        .iter()
-        .find(|bone| matches(bone) && !bone.cubes.is_empty())
-        .or_else(|| {
-            entry
-                .bones
-                .iter()
-                .find(|bone| fallback(bone) && !bone.cubes.is_empty())
-        })
-        .ok_or_else(|| format!("no bone named {requested:?} with a box in the geometry file"))?;
-
-    let cube = bone
-        .cubes
-        .first()
-        .ok_or_else(|| format!("bone {:?} has no boxes", bone.name))?;
-    Ok(ArmBox {
-        bone: bone.name.clone(),
-        pivot: Vec3::from(bone.pivot),
-        cube: Cube {
-            origin: cube.origin,
-            size: cube.size,
-            uv: cube.uv,
-            rotation: cube.rotation,
-            pivot: cube.pivot,
-            mirror: cube.mirror,
-        },
-        texture: (
-            entry.description.texture_width,
-            entry.description.texture_height,
-        ),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The right arm as it comes out of the geometry compiled into the binary,
-    /// so these tests describe the model that ships rather than a copy of it.
-    fn arm() -> ArmBox {
-        crate::hand::HandAssets::embedded().arm
-    }
-
-    /// A miniature geometry file with the arm reduced to a single box.
-    const SAMPLE: &str = r#"{
-        "format_version": "1.12.0",
-        "minecraft:geometry": [{
-            "description": {
-                "identifier": "geometry.humanoid.custom",
-                "texture_width": 64,
-                "texture_height": 64
-            },
-            "bones": [
-                { "name": "body", "pivot": [0, 24, 0], "cubes": [
-                    { "origin": [-4, 12, -2], "size": [8, 12, 4], "uv": [16, 16] }
-                ]},
-                { "name": "rightArm", "pivot": [-5, 2, 0], "cubes": [
-                    { "origin": [-8, -2, -2], "size": [4, 12, 4], "uv": [40, 16] }
-                ]}
-            ]
-        }]
-    }"#;
-
-    #[test]
-    fn the_right_arm_is_found_by_name() {
-        let arm = parse_geometry(SAMPLE, ARM_BONE).unwrap();
-        assert_eq!(arm.bone, "rightArm");
-        assert_eq!(arm.pivot, Vec3::new(-5.0, 2.0, 0.0));
-        assert_eq!(arm.cube.size, [4.0, 12.0, 4.0]);
-        assert_eq!(arm.cube.uv, [40.0, 16.0]);
-        assert_eq!(arm.texture, (64.0, 64.0));
-    }
-
-    #[test]
-    fn a_missing_arm_bone_falls_back_to_any_arm() {
-        let renamed = SAMPLE.replace("\"rightArm\"", "\"Right_Arm_Bone\"");
-        let arm = parse_geometry(&renamed, ARM_BONE).unwrap();
-        assert_eq!(arm.bone, "Right_Arm_Bone");
-    }
-
-    #[test]
-    fn the_box_is_centred_on_the_pivot_and_scaled_to_blocks() {
-        let arm = arm();
-        let mesh = arm.mesh();
-        assert_eq!(mesh.vertices.len(), 24);
-        assert_eq!(mesh.indices.len(), 36);
-
-        // The box runs from (-8,12,-2) to (-4,24,2) in model units, minus the
-        // pivot at (-5,22,0): that is -3..1, -10..2, -2..2 sixteenths, so the arm
-        // hangs below the shoulder rather than straddling it.
-        let positions: Vec<Vec3> = mesh
-            .vertices
-            .iter()
-            .map(|vertex| Vec3::from(vertex.position))
-            .collect();
-        let min = positions
-            .iter()
-            .fold(Vec3::splat(f32::MAX), |a, b| a.min(*b));
-        let max = positions
-            .iter()
-            .fold(Vec3::splat(f32::MIN), |a, b| a.max(*b));
-        assert!(
-            (min - Vec3::new(-3.0, -10.0, -2.0) * UNIT).length() < 1e-6,
-            "{min:?}"
-        );
-        assert!(
-            (max - Vec3::new(1.0, 2.0, 2.0) * UNIT).length() < 1e-6,
-            "{max:?}"
-        );
-    }
-
-    #[test]
-    fn each_face_samples_its_own_cell_of_the_skin() {
-        // The hardcoded arm cells, in texels: two cells on the top strip, then
-        // four side faces, and the vertical cell 12 texels tall.
-        let expected = [
-            ([-1.0, 0.0, 0.0], 48.0), // -X
-            ([1.0, 0.0, 0.0], 40.0),  // +X
-            ([0.0, -1.0, 0.0], 48.0), // bottom
-            ([0.0, 1.0, 0.0], 44.0),  // top
-            ([0.0, 0.0, -1.0], 44.0), // front
-            ([0.0, 0.0, 1.0], 52.0),  // back
-        ];
-        for (face, (normal, left)) in arm().mesh().vertices.chunks_exact(4).zip(expected) {
-            assert_eq!(face[0].normal, normal, "{face:?}");
-            let min_u = face
-                .iter()
-                .map(|vertex| vertex.uv[0])
-                .fold(f32::MAX, f32::min);
-            assert!(
-                (min_u * 64.0 - left).abs() < 1e-4,
-                "face {normal:?} starts at texel {}",
-                min_u * 64.0
-            );
-        }
-    }
-
-    #[test]
-    fn every_face_has_the_four_corners_of_the_box() {
-        let mesh = arm().mesh();
-        for face in mesh.vertices.chunks_exact(4) {
-            // Each face must span two of the three axes, which means exactly one
-            // component is constant across its corners.
-            let constant = (0..3)
-                .filter(|axis| {
-                    let first = face[0].position[*axis];
-                    face.iter().all(|vertex| vertex.position[*axis] == first)
-                })
-                .count();
-            assert_eq!(constant, 1, "{face:?}");
-        }
-    }
-
-    #[test]
-    fn the_uvs_stay_inside_the_skin_texture() {
-        for vertex in arm().mesh().vertices {
-            assert!((0.0..=1.0).contains(&vertex.uv[0]), "{:?}", vertex.uv);
-            assert!((0.0..=1.0).contains(&vertex.uv[1]), "{:?}", vertex.uv);
-        }
-        // The arm occupies 40..56 by 16..32 on a 64x64 skin.
-        let mesh = arm().mesh();
-        let left = mesh
-            .vertices
-            .iter()
-            .map(|vertex| vertex.uv[0])
-            .fold(f32::MAX, f32::min);
-        let right = mesh
-            .vertices
-            .iter()
-            .map(|vertex| vertex.uv[0])
-            .fold(f32::MIN, f32::max);
-        assert!((left - 40.0 / 64.0).abs() < 1e-6, "{left}");
-        assert!((right - 56.0 / 64.0).abs() < 1e-6, "{right}");
-        // And 16..32 on the other axis, so it is the arm and not the leg above
-        // or the second skin layer below.
-        let top = mesh
-            .vertices
-            .iter()
-            .map(|vertex| vertex.uv[1])
-            .fold(f32::MAX, f32::min);
-        let bottom = mesh
-            .vertices
-            .iter()
-            .map(|vertex| vertex.uv[1])
-            .fold(f32::MIN, f32::max);
-        assert!((top - 16.0 / 64.0).abs() < 1e-6, "{top}");
-        assert!((bottom - 32.0 / 64.0).abs() < 1e-6, "{bottom}");
-    }
-
-    #[test]
-    fn a_file_without_an_arm_is_an_error() {
-        let empty = r#"{ "minecraft:geometry": [{ "description": {}, "bones": [] }] }"#;
-        assert!(parse_geometry(empty, ARM_BONE).is_err());
-        assert!(parse_geometry("{}", ARM_BONE).is_err());
-        assert!(parse_geometry("not json", ARM_BONE).is_err());
-    }
+    pivot: Option<[f32; 3]>,
+    #[serde(default)]
+    mirror: bool,
 }
