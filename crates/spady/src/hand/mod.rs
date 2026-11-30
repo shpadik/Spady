@@ -22,13 +22,18 @@
 //! [`model_matrix`] then places that space in front of the camera, which is what
 //! makes the arm follow the view without any view matrix of its own.
 //!
-//! The placement is the animation file's and nothing else: the arm is moved by
-//! the keyframe's `position`, turned about its shoulder pivot by its `rotation`
-//! and scaled by its `scale`. There is no translation, yaw or scale of the hand's
-//! own to distort them, so a keyframe that says `[0, 0, 0]` puts the arm exactly
-//! at its pivot. The one thing the file cannot say is which way its space faces
-//! the camera, so [`model_matrix`] reads it as the player's own arm seen from the
-//! front: `+Z` points at the eye.
+//! Two things place the arm, in this order:
+//!
+//! * the viewmodel placement - [`BASE_TRANSLATE`], [`BASE_YAW`] and
+//!   [`BASE_SCALE`], which put the arm in the bottom-right corner of the frame at
+//!   a readable size. These are the only hand-written numbers in the hand, and
+//!   they are named here rather than buried in a matrix;
+//! * the animation file's own `position`, `rotation` and `scale`, applied on top
+//!   inside that placement, so a keyframe that says `[0, 0, 0]` leaves the arm at
+//!   its shoulder pivot and every keyframe moves it from there.
+//!
+//! The file cannot say which way its space faces the camera, so [`model_matrix`]
+//! reads it as the player's own arm seen from the front: `+Z` points at the eye.
 //!
 //! [`hand_projection`] is the projection the hand is drawn with: its own field
 //! of view and its own near plane, so the arm's framing does not depend on the
@@ -53,6 +58,21 @@ const ANIMATION_JSON: &str =
 
 /// The skin the arm's UVs were painted against.
 const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/entity/steve.png");
+
+/// Where the arm sits in front of the eye, in blocks: to the right, below it,
+/// and a little in front of it.
+///
+/// This is the viewmodel's placement, not the animation's: the file's own
+/// `position` is added on top of it by [`model_matrix`].
+///
+/// A negative `y` is *down* in view space, which is where the arm has to go.
+pub const BASE_TRANSLATE: Vec3 = Vec3::new(0.6, -0.6, -1.2);
+
+/// How much the arm is scaled down from the model's own size.
+pub const BASE_SCALE: Vec3 = Vec3::splat(0.4);
+
+/// Yaw of the arm, in radians: turns the model's arm around to face the eye.
+pub const BASE_YAW: f32 = -std::f32::consts::FRAC_PI_4;
 
 /// Vertical field of view of the hand's own projection, in degrees.
 pub const HAND_FOV_DEGREES: f32 = 70.0;
@@ -252,10 +272,12 @@ fn hand_space() -> Mat4 {
 /// pivot, so the arm turns about its shoulder rather than about the middle of
 /// the box.
 ///
-/// Every number in the result comes from the files: `pose.position` is the
-/// keyframe's `position`, `pose.rotation` its `rotation`, `pose.scale` its
-/// `scale`. Nothing is added to them, and rotation order is the model format's
-/// `X`, then `Y`, then `Z`.
+/// The pose is applied unmodified: `pose.position` is the keyframe's
+/// `position`, `pose.rotation` its `rotation`, `pose.scale` its `scale`, in the
+/// model format's `X`, then `Y`, then `Z` order. It is nested inside the
+/// viewmodel placement ([`BASE_TRANSLATE`], [`BASE_YAW`], [`BASE_SCALE`]), so the
+/// animation moves the arm within the corner of the frame rather than deciding
+/// where the corner is.
 #[must_use]
 pub fn model_matrix(pose: &Pose, pivot: Vec3) -> Mat4 {
     let space = hand_space();
@@ -265,7 +287,10 @@ pub fn model_matrix(pose: &Pose, pivot: Vec3) -> Mat4 {
         pose.rotation.y.to_radians(),
         pose.rotation.z.to_radians(),
     );
-    space
+    Mat4::from_translation(BASE_TRANSLATE)
+        * Mat4::from_rotation_y(BASE_YAW)
+        * Mat4::from_scale(BASE_SCALE)
+        * space
         * Mat4::from_translation(pivot + pose.position * UNIT)
         * rotation
         * Mat4::from_scale(pose.scale)
@@ -289,15 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn the_hand_adds_no_transform_of_its_own() {
+    fn the_viewmodel_placement_is_the_corner_of_the_frame() {
         assert_eq!((HAND_FOV_DEGREES, HAND_NEAR, HAND_FAR), (70.0, 0.05, 100.0));
-        // A zero pose leaves the mesh exactly where the model puts it: the only
-        // movement is the bone's own pivot, and the arm keeps its size.
+        assert_eq!(BASE_TRANSLATE, Vec3::new(0.6, -0.6, -1.2));
+        assert_eq!(BASE_SCALE, Vec3::splat(0.4));
+        assert!((BASE_YAW + std::f32::consts::FRAC_PI_4).abs() < 1e-6);
+
+        // A zero pose leaves the mesh at its shoulder pivot, inside the
+        // placement: scaled down, yawed and moved into the corner.
         let pivot = Vec3::new(-5.0, 22.0, 0.0) * UNIT;
         let model = model_matrix(&Pose::default(), pivot);
+        let expected = BASE_TRANSLATE
+            + Mat4::from_rotation_y(BASE_YAW).transform_vector3(pivot * BASE_SCALE.x);
         let origin = model.transform_point3(Vec3::ZERO);
-        assert!((origin - pivot).length() < 1e-5, "{origin:?}");
-        assert!((model.transform_vector3(Vec3::Y).length() - 1.0).abs() < 1e-5);
+        assert!((origin - expected).length() < 1e-5, "{origin:?}");
+        // The arm keeps its proportions, and is not mirrored into an inside-out
+        // box.
+        let up = model.transform_vector3(Vec3::Y);
+        assert!((up.length() - BASE_SCALE.y).abs() < 1e-5, "{up:?}");
         assert!(model.determinant() > 0.0, "the arm must not be inside out");
     }
 
@@ -428,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn the_arm_fills_a_useful_part_of_the_frame() {
+    fn the_arm_hangs_in_the_bottom_right_corner() {
         let assets = HandAssets::embedded();
         let projection = hand_projection(1280, 720);
         let model = rest(&assets);
@@ -442,28 +476,28 @@ mod tests {
             min_y = min_y.min(ndc.y);
             max_y = max_y.max(ndc.y);
         }
-        // The right arm, on the right-hand side and tall enough to read as a
-        // forearm. These are where the file's own numbers put it, so a wrong
-        // unit, scale or pivot shows up here at once.
+        // NDC `+y` is up, so a hand below the eye has a negative `y` here. This
+        // is the check that catches a flipped translation: the arm must not be
+        // in the top right, where it started.
         assert!(min_x > 0.3, "the right arm must be on the right: {min_x}");
-        assert!(max_x > 0.6, "the arm is squeezed into the edge: {max_x}");
+        assert!(max_y < 0.0, "the arm is above the eye line: {max_y}");
+        assert!(max_y > -0.9, "the arm is off the bottom edge: {max_y}");
         assert!(
-            max_y - min_y >= 0.4,
+            max_y - min_y >= 0.3,
             "the visible arm is only {} of the screen tall",
             max_y - min_y
         );
-        // The shoulder is one pivot and one `position` from the model origin,
-        // with nothing of the hand's own in between.
+        // The shoulder sits one scaled, yawed pivot-and-position from the eye,
+        // inside the corner placement. The model's `+Z` is the camera's `-Z`,
+        // which is why the depth flips sign here.
         let shoulder = model.transform_point3(Vec3::ZERO);
+        let bone = Vec3::new(13.5 - 5.0, -10.0 + 22.0, -12.0) * UNIT * BASE_SCALE.x;
+        let offset = Mat4::from_rotation_y(BASE_YAW).transform_vector3(bone);
         assert!(
-            (shoulder.x - (13.5 - 5.0) * UNIT).abs() < 1e-4,
+            (shoulder - (BASE_TRANSLATE + offset)).length() < 1e-4,
             "{shoulder:?}"
         );
-        assert!(
-            (shoulder.y - (-10.0 + 22.0) * UNIT).abs() < 1e-4,
-            "{shoulder:?}"
-        );
-        assert!((shoulder.z + 12.0 * UNIT).abs() < 1e-4, "{shoulder:?}");
+        assert!(shoulder.z < 0.0, "the arm must be in front of the eye");
     }
 
     #[test]

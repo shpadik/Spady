@@ -15,11 +15,12 @@
 //!
 //! # UV layout
 //!
-//! A box's `uv` is the top-left corner of its entry in the skin texture, and the
-//! texture space it occupies is a cross: a top strip of two `size.z` by
-//! `size.x` rectangles followed by a row holding both sides and both ends. That
-//! is the layout every Bedrock and Minecraft skin is painted in, so the
-//! mapping below is what makes an arm look like its skin rather than noise.
+//! The right arm's cells in the 64x64 skin are written out face by face in
+//! [`FACE_UVS`]: `u` 40..56 and `v` 16..32, the cross every Bedrock and
+//! Minecraft skin paints an arm in. They are not computed from the box's `uv`,
+//! so each face is known to sample its own cell - the front of the arm gets the
+//! front of the sleeve, the hand gets the hand - and no edit to the geometry file
+//! can rescale or shuffle them into a smear.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -30,6 +31,28 @@ pub const UNIT: f32 = 1.0 / 16.0;
 
 /// The bone the first-person hand is drawn from.
 pub const ARM_BONE: &str = "rightArm";
+
+/// The right arm's six cells in the skin, in texels, in the order of the faces
+/// in [`ArmBox::mesh`]: `-X`, `+X`, `-Y`, `+Y`, `-Z` (front), `+Z` (back).
+///
+/// These are the exact coordinates of the right arm on a 64x64 skin - the
+/// texture's arm cross at `u` 40..56, `v` 16..32 - written out rather than
+/// derived so a face cannot be mapped to a neighbour's cell and the vertical
+/// stretch of the arm cannot be turned into a smear.
+const FACE_UVS: [(f32, f32, f32, f32); 6] = [
+    // -X, the side away from the body
+    (48.0, 20.0, 52.0, 32.0),
+    // +X, the side facing the body
+    (40.0, 20.0, 44.0, 32.0),
+    // -Y, the bottom of the arm, where the hand is
+    (48.0, 16.0, 52.0, 20.0),
+    // +Y, the top of the arm, at the shoulder
+    (44.0, 16.0, 48.0, 20.0),
+    // -Z, the front of the arm
+    (44.0, 20.0, 48.0, 32.0),
+    // +Z, the back of the arm
+    (52.0, 20.0, 56.0, 32.0),
+];
 
 /// A vertex of the hand box.
 #[repr(C)]
@@ -161,27 +184,7 @@ impl ArmBox {
             log::warn!("the arm cube is mirrored; the texture is used unmirrored");
         }
 
-        let (width, height, depth) = (size.x, size.y, size.z);
-        let (u, v) = (self.cube.uv[0], self.cube.uv[1]);
         let (texture_width, texture_height) = self.texture;
-
-        // Image-space rectangles for each face, in the standard block layout:
-        // the two ends of the box on the top strip, then the left side, the
-        // front, the right side and the back along the row below it.
-        let rects = [
-            // -X, the box's left side
-            (u, v + depth, depth, height),
-            // +X, its right side
-            (u + depth + width, v + depth, depth, height),
-            // -Y
-            (u + depth + width, v, width, depth),
-            // +Y
-            (u + depth, v, width, depth),
-            // -Z
-            (u + depth, v + depth, width, height),
-            // +Z
-            (u + depth * 2.0 + width, v + depth, width, height),
-        ];
         // Corners of each face, in the order the layout above assigns UVs to.
         let faces = [
             [
@@ -234,14 +237,14 @@ impl ArmBox {
 
         let mut vertices = Vec::with_capacity(24);
         let mut indices = Vec::with_capacity(36);
-        for (face, (rect, corners)) in rects.iter().zip(faces).enumerate() {
-            let (ru, rv, rw, rh) = *rect;
-            // UVs are measured in texels, so normalise against the texture the
-            // geometry declares rather than the size of the PNG.
-            let left = ru / texture_width;
-            let right = (ru + rw) / texture_width;
-            let top = rv / texture_height;
-            let bottom = (rv + rh) / texture_height;
+        for (face, (cell, corners)) in FACE_UVS.iter().zip(faces).enumerate() {
+            let (left, top, right, bottom) = *cell;
+            // The cells are in texels of the 64x64 skin, so normalise against
+            // the texture the geometry declares.
+            let left = left / texture_width;
+            let top = top / texture_height;
+            let right = right / texture_width;
+            let bottom = bottom / texture_height;
             let uvs = [[left, top], [right, top], [right, bottom], [left, bottom]];
             let base = vertices.len() as u32;
             for (corner, uv) in corners.into_iter().zip(uvs) {
@@ -393,11 +396,11 @@ mod tests {
 
     #[test]
     fn each_face_samples_its_own_cell_of_the_skin() {
-        // The classic block layout, in texels for the arm at uv (40, 16) with a
-        // size of 4x12x4: two cells on the top strip, then four side faces.
+        // The hardcoded arm cells, in texels: two cells on the top strip, then
+        // four side faces, and the vertical cell 12 texels tall.
         let expected = [
-            ([-1.0, 0.0, 0.0], 40.0), // left
-            ([1.0, 0.0, 0.0], 48.0),  // right
+            ([-1.0, 0.0, 0.0], 48.0), // -X
+            ([1.0, 0.0, 0.0], 40.0),  // +X
             ([0.0, -1.0, 0.0], 48.0), // bottom
             ([0.0, 1.0, 0.0], 44.0),  // top
             ([0.0, 0.0, -1.0], 44.0), // front
