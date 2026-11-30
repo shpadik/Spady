@@ -80,6 +80,22 @@ impl Default for Pose {
     }
 }
 
+impl Pose {
+    /// Layers `other` on top of this pose.
+    ///
+    /// The first-person clips stack rather than replace each other: `empty_hand`
+    /// places the arm and `walk`/`attack_rotation` move it from there, so
+    /// offsets and angles add while scales multiply.
+    #[must_use]
+    pub fn layer(self, other: Self) -> Self {
+        Self {
+            rotation: self.rotation + other.rotation,
+            position: self.position + other.position,
+            scale: self.scale * other.scale,
+        }
+    }
+}
+
 /// One animated channel: a rotation, a position, or a scale over time.
 #[derive(Clone, Debug)]
 pub struct Channel {
@@ -253,23 +269,28 @@ impl Clip {
     }
 }
 
-/// The three clips the hand plays, already mapped to states.
+/// The three clips that make up the first-person arm, in the order they layer.
+///
+/// The file does not switch between them: `empty_hand` is where the arm sits
+/// with nothing in hand, and `walk` and `attack_rotation` are deltas played on
+/// top of it. [`Animator::pose`] adds them together, which is how vanilla stacks
+/// them.
 #[derive(Clone, Debug)]
 pub struct Clips {
-    /// Standing still.
-    pub idle: Clip,
-    /// Moving.
+    /// The standing pose, from `animation.player.first_person.empty_hand`.
+    pub base: Clip,
+    /// The bob while walking, layered on [`Self::base`].
     pub walk: Clip,
-    /// A tap.
+    /// The swing, layered on [`Self::base`].
     pub attack: Clip,
 }
 
 impl Clips {
-    /// No animation at all: the arm stays in its bind pose.
+    /// No animation at all: every layer is the identity.
     #[must_use]
     pub fn neutral() -> Self {
         Self {
-            idle: Clip::neutral(),
+            base: Clip::neutral(),
             walk: Clip::neutral(),
             attack: Clip::neutral(),
         }
@@ -291,7 +312,7 @@ impl Clips {
         }
     }
 
-    /// Maps every clip in `file` onto a state.
+    /// Picks the base, walk and attack clips out of `file`.
     ///
     /// Unknown clips are ignored: a file may carry first-person animations for
     /// other bones, and there is no reason to reject it for that.
@@ -300,18 +321,14 @@ impl Clips {
         let mut clips = Self::neutral();
         let mut found: [Option<String>; 3] = [None, None, None];
         for (name, animation) in &file.animations {
-            let Some(state) = classify(name, animation.condition.as_deref()) else {
+            let Some(layer) = classify(name, animation.condition.as_deref()) else {
                 continue;
             };
-            let index = match state {
-                AnimState::Idle => 0,
-                AnimState::Walk => 1,
-                AnimState::Attack => 2,
-            };
+            let index = layer.index();
             if found[index].is_some() {
                 log::warn!(
-                    "animation {name:?} also maps to {}; keeping {:?}",
-                    state.name(),
+                    "animation {name:?} also maps to the {} layer; keeping {:?}",
+                    layer.name(),
                     found[index]
                 );
                 continue;
@@ -346,76 +363,93 @@ impl Clips {
                 scale,
             };
             log::info!(
-                "Hand animation {} from {name:?}: {:.2} s, {}",
-                state.name(),
+                "Hand {} from {name:?}: {:.2} s, {}",
+                layer.name(),
                 // `duration` rather than `length`: vanilla's hand clips carry no
                 // `animation_length` and are timed by the variable they read.
                 clip.duration(),
                 if looping { "looping" } else { "once" }
             );
-            clips.set(state, clip);
+            clips.set(layer, clip);
             found[index] = Some(name.clone());
         }
 
-        // A file that only ships some of the clips still needs all three; the
-        // idle pose is the least surprising stand-in for a missing one.
+        // A missing layer still leaves the arm drawn; it just does not move.
         if found[0].is_none() {
-            log::warn!("no idle animation in the file; the hand will not sway");
+            log::warn!("no empty_hand animation in the file; the arm has no pose");
         }
         if found[1].is_none() {
-            log::warn!("no walk animation in the file; using the idle clip");
-            clips.walk = clips.idle.clone();
+            log::warn!("no walk animation in the file; the hand will not bob");
         }
         if found[2].is_none() {
-            log::warn!("no attack animation in the file; using the idle clip");
-            clips.attack = clips.idle.clone();
+            log::warn!("no attack animation in the file; a tap will not swing");
         }
         clips
     }
 
-    fn set(&mut self, state: AnimState, clip: Clip) {
-        match state {
-            AnimState::Idle => self.idle = clip,
-            AnimState::Walk => self.walk = clip,
-            AnimState::Attack => self.attack = clip,
-        }
-    }
-
-    /// The clip for `state`.
-    #[must_use]
-    pub fn of(&self, state: AnimState) -> &Clip {
-        match state {
-            AnimState::Idle => &self.idle,
-            AnimState::Walk => &self.walk,
-            AnimState::Attack => &self.attack,
+    fn set(&mut self, layer: Layer, clip: Clip) {
+        match layer {
+            Layer::Base => self.base = clip,
+            Layer::Walk => self.walk = clip,
+            Layer::Attack => self.attack = clip,
         }
     }
 }
 
-/// Decides which state an animation belongs to, once, at load time.
+/// One of the three layers the hand plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layer {
+    /// Where the arm sits with nothing in hand.
+    Base,
+    /// The bob while moving.
+    Walk,
+    /// The swing.
+    Attack,
+}
+
+impl Layer {
+    fn index(self) -> usize {
+        match self {
+            Self::Base => 0,
+            Self::Walk => 1,
+            Self::Attack => 2,
+        }
+    }
+
+    /// A short name for logs.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Base => "base pose",
+            Self::Walk => "walk",
+            Self::Attack => "attack",
+        }
+    }
+}
+
+/// Decides which layer an animation belongs to, once, at load time.
 ///
-/// The name is the usual signal (`...firstperson.attack`), and a Molang
+/// The name is the usual signal (`...first_person.empty_hand`), and a Molang
 /// condition on the animation, when there is one, is the more precise one. Both
 /// are read here so the frame loop only ever sees the enum.
-fn classify(name: &str, condition: Option<&str>) -> Option<AnimState> {
+fn classify(name: &str, condition: Option<&str>) -> Option<Layer> {
     let name = name.to_ascii_lowercase();
     if name.contains("attack") {
-        return Some(AnimState::Attack);
+        return Some(Layer::Attack);
+    }
+    if name.contains("empty") {
+        return Some(Layer::Base);
     }
     if let Some(condition) = condition {
         let condition = condition.to_ascii_lowercase();
         if condition.contains("attacking") {
-            return Some(AnimState::Attack);
+            return Some(Layer::Attack);
         }
         if condition.contains("is_moving") || condition.contains("walk") {
-            return Some(AnimState::Walk);
+            return Some(Layer::Walk);
         }
     }
     if name.contains("walk") || name.contains("run") || name.contains("move") {
-        return Some(AnimState::Walk);
-    }
-    if name.contains("idle") || name.contains("stand") {
-        return Some(AnimState::Idle);
+        return Some(Layer::Walk);
     }
     None
 }
@@ -521,14 +555,17 @@ impl Animator {
     }
 
     /// The arm transform for this instant.
+    ///
+    /// The base pose is always applied; walking adds its bob and a swing adds
+    /// its rotation on top, so the arm never snaps back to a bind pose between
+    /// clips.
     #[must_use]
     pub fn pose(&self, clips: &Clips) -> Pose {
-        let clip = clips.of(self.state);
         // Vanilla's attack channel is a function of `variable.attack_time`, a
         // number that runs from 0 to 1 over one swing, so the animator's own
         // clock is what has to drive it.
         let attack_time = if self.state == AnimState::Attack {
-            (self.time / clip.duration()).clamp(0.0, 1.0)
+            (self.time / clips.attack.duration()).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -550,7 +587,16 @@ impl Animator {
             hand_bob: f32::from(u8::from(self.moving)),
             item_rotation_factor: 1.0,
         };
-        clip.sample(self.time, &context)
+        let pose = clips.base.sample(self.time, &context);
+        let layer = match self.state {
+            AnimState::Idle => None,
+            AnimState::Walk => Some(clips.walk.sample(self.time, &context)),
+            AnimState::Attack => Some(clips.attack.sample(self.time, &context)),
+        };
+        match layer {
+            Some(layer) => pose.layer(layer),
+            None => pose,
+        }
     }
 }
 
@@ -682,19 +728,20 @@ mod tests {
     const SAMPLE: &str = r#"{
         "format_version": "1.8.0",
         "animations": {
-            "animation.player.firstperson.idle": {
+            "animation.player.first_person.empty_hand": {
                 "loop": true,
-                "animation_length": 4.0,
                 "bones": {
                     "rightArm": {
-                        "rotation": {
-                            "0.0": [0, 0, 0],
-                            "2.0": [0, 0, 5]
-                        }
+                        "position": [13.5, -10, 12],
+                        "rotation": [
+                            "95.0 + variable.is_using_vr * 7.5",
+                            -45.0,
+                            "115.0 + variable.is_using_vr * -2.5"
+                        ]
                     }
                 }
             },
-            "animation.player.firstperson.walk": {
+            "animation.player.first_person.walk": {
                 "loop": true,
                 "animation_length": 1.0,
                 "bones": {
@@ -703,7 +750,7 @@ mod tests {
                     }
                 }
             },
-            "animation.player.firstperson.attack": {
+            "animation.player.first_person.attack_rotation": {
                 "loop": "hold_on_last_frame",
                 "animation_length": 0.5,
                 "bones": {
@@ -720,10 +767,13 @@ mod tests {
     }"#;
 
     #[test]
-    fn each_clip_is_mapped_to_a_state_once() {
+    fn each_layer_is_mapped_once() {
         let clips = Clips::from_json(SAMPLE);
-        assert_eq!(clips.idle.length, 4.0);
-        assert!(clips.idle.looping);
+        // The standing pose is the `empty_hand` keyframe, read as it stands.
+        let base = clips.base.sample(0.0, &Context::at_time(0.0));
+        assert_eq!(base.position, Vec3::new(13.5, -10.0, 12.0));
+        assert!((base.rotation.x - 95.0).abs() < 1e-5, "{base:?}");
+        assert_eq!(base.scale, Vec3::ONE);
         assert_eq!(clips.walk.length, 1.0);
         assert_eq!(clips.attack.length, 0.5);
         // "hold_on_last_frame" is a one-shot clip.
@@ -733,15 +783,13 @@ mod tests {
     #[test]
     fn keyframes_interpolate_between_their_times() {
         let clips = Clips::from_json(SAMPLE);
-        let context = Context::at_time(1.0);
-        // Halfway from 0 to 5 degrees.
-        let pose = clips.idle.sample(1.0, &context);
-        assert!((pose.rotation.z - 2.5).abs() < 1e-5, "{pose:?}");
-        assert_eq!(clips.idle.sample(0.0, &context).rotation.z, 0.0);
-        // The idle clip loops over 4 s, so negative and very late times both
-        // wrap into it rather than holding the last key.
-        assert_eq!(clips.idle.sample(-1.0, &context).rotation.z, 5.0);
-        assert_eq!(clips.idle.sample(99.0, &context).rotation.z, 5.0);
+        let context = Context::at_time(0.125);
+        // Halfway from 0 to -60 degrees.
+        let pose = clips.attack.sample(0.125, &context);
+        assert!((pose.rotation.x + 30.0).abs() < 1e-4, "{pose:?}");
+        assert!(clips.attack.sample(0.0, &context).rotation.x.abs() < 1e-6);
+        // A clip that does not loop holds its last keyframe.
+        assert!(clips.attack.sample(9.0, &context).rotation.x.abs() < 1e-6);
     }
 
     #[test]
@@ -767,11 +815,33 @@ mod tests {
         assert_eq!(animator.state(), AnimState::Attack);
         animator.update(0.25, true, &clips);
         assert_eq!(animator.state(), AnimState::Attack);
-        assert!(animator.pose(&clips).rotation.x < -30.0);
+        // The swing is layered on the standing pose rather than replacing it.
+        let pose = animator.pose(&clips);
+        assert!((pose.rotation.x - 35.0).abs() < 1e-3, "{pose:?}");
+        assert!((pose.rotation.z - 115.0).abs() < 1e-3, "{pose:?}");
 
         // The attack is half a second; a little past it hands back to walking.
         animator.update(0.3, true, &clips);
         assert_eq!(animator.state(), AnimState::Walk);
+    }
+
+    #[test]
+    fn the_standing_pose_is_under_every_layer() {
+        let clips = Clips::from_json(SAMPLE);
+        let mut animator = Animator::new();
+        animator.update(0.1, false, &clips);
+        let idle = animator.pose(&clips);
+        animator.update(0.1, true, &clips);
+        let walking = animator.pose(&clips);
+        // Neither the base position nor its scale is lost when a layer plays.
+        assert_eq!(idle.position, Vec3::new(13.5, -10.0, 12.0));
+        assert_eq!(walking.position, Vec3::new(13.5, -10.0, 12.0));
+        assert_eq!(walking.scale, Vec3::ONE);
+        // Walking only turns the arm; the base rotation is still underneath.
+        assert!(
+            (walking.rotation.x - 95.0).abs() <= 10.0 + 1e-3,
+            "{walking:?}"
+        );
     }
 
     #[test]
@@ -787,7 +857,7 @@ mod tests {
     #[test]
     fn a_file_with_no_clips_still_plays_something() {
         let clips = Clips::from_json(r#"{"animations": {}}"#);
-        assert_eq!(clips.idle.length, 0.0);
+        assert_eq!(clips.base.length, 0.0);
         let mut animator = Animator::new();
         animator.trigger_attack();
         animator.update(1.0, false, &clips);
@@ -806,7 +876,7 @@ mod tests {
             r#"{"animations": {"animation.other": {"animation_length": 1.0,
                 "bones": {"head": {"rotation": [0, 90, 0]}}}}}"#,
         );
-        assert_eq!(other.idle.length, 0.0);
+        assert_eq!(other.base.length, 0.0);
     }
 
     #[test]

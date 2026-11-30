@@ -165,12 +165,14 @@ impl ArmBox {
         let (u, v) = (self.cube.uv[0], self.cube.uv[1]);
         let (texture_width, texture_height) = self.texture;
 
-        // Image-space rectangles for each face, in the standard block layout.
+        // Image-space rectangles for each face, in the standard block layout:
+        // the two ends of the box on the top strip, then the left side, the
+        // front, the right side and the back along the row below it.
         let rects = [
-            // -X
-            (u + depth + width, v + depth, depth, height),
-            // +X
+            // -X, the box's left side
             (u, v + depth, depth, height),
+            // +X, its right side
+            (u + depth + width, v + depth, depth, height),
             // -Y
             (u + depth + width, v, width, depth),
             // +Y
@@ -394,8 +396,8 @@ mod tests {
         // The classic block layout, in texels for the arm at uv (40, 16) with a
         // size of 4x12x4: two cells on the top strip, then four side faces.
         let expected = [
-            ([-1.0, 0.0, 0.0], 48.0), // left
-            ([1.0, 0.0, 0.0], 40.0),  // right
+            ([-1.0, 0.0, 0.0], 40.0), // left
+            ([1.0, 0.0, 0.0], 48.0),  // right
             ([0.0, -1.0, 0.0], 48.0), // bottom
             ([0.0, 1.0, 0.0], 44.0),  // top
             ([0.0, 0.0, -1.0], 44.0), // front
@@ -451,6 +453,20 @@ mod tests {
             .fold(f32::MIN, f32::max);
         assert!((left - 40.0 / 64.0).abs() < 1e-6, "{left}");
         assert!((right - 56.0 / 64.0).abs() < 1e-6, "{right}");
+        // And 16..32 on the other axis, so it is the arm and not the leg above
+        // or the second skin layer below.
+        let top = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.uv[1])
+            .fold(f32::MAX, f32::min);
+        let bottom = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.uv[1])
+            .fold(f32::MIN, f32::max);
+        assert!((top - 16.0 / 64.0).abs() < 1e-6, "{top}");
+        assert!((bottom - 32.0 / 64.0).abs() < 1e-6, "{bottom}");
     }
 
     #[test]

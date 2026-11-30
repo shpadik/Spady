@@ -3,7 +3,10 @@ members = ["crates/spady", "crates/spady-world"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+# The Android APK's versionName, and the upper bits of its versionCode (see
+# `crates/spady/Cargo.toml`): bump this for every build that should install as
+# an update over the previous one.
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 

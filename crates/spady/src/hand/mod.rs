@@ -22,10 +22,13 @@
 //! [`model_matrix`] then places that space in front of the camera, which is what
 //! makes the arm follow the view without any view matrix of its own.
 //!
-//! The base transform places the arm's shoulder pivot at
-//! `(0.5, -0.5, -0.8)` in front of the camera, yaws it `-45` degrees and scales
-//! it up by `1.5`. The animation is applied inside it, so a keyframe moves the
-//! arm within the hand's own space rather than in world space.
+//! The placement is the animation file's and nothing else: the arm is moved by
+//! the keyframe's `position`, turned about its shoulder pivot by its `rotation`
+//! and scaled by its `scale`. There is no translation, yaw or scale of the hand's
+//! own to distort them, so a keyframe that says `[0, 0, 0]` puts the arm exactly
+//! at its pivot. The one thing the file cannot say is which way its space faces
+//! the camera, so [`model_matrix`] reads it as the player's own arm seen from the
+//! front: `+Z` points at the eye.
 //!
 //! [`hand_projection`] is the projection the hand is drawn with: its own field
 //! of view and its own near plane, so the arm's framing does not depend on the
@@ -35,7 +38,7 @@ pub mod animation;
 pub mod geometry;
 pub mod molang;
 
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Vec3};
 
 pub use animation::{AnimState, Animator, Clips, Pose};
 pub use geometry::{ArmBox, HandMesh, HandVertex, UNIT};
@@ -50,27 +53,6 @@ const ANIMATION_JSON: &str =
 
 /// The skin the arm's UVs were painted against.
 const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/entity/steve.png");
-
-/// Where the arm's shoulder pivot sits in camera space, in blocks.
-///
-/// Camera space looks down `-Z` with `+X` to the right and `+Y` up, so this is
-/// in front of the eye, to the right of it, and below it: the corner a
-/// first-person hand belongs in. Close enough that the arm is large on screen,
-/// and low enough that its shoulder sits near the bottom edge the way
-/// Minecraft's does.
-pub const BASE_TRANSLATE: Vec3 = Vec3::new(0.5, -0.5, -0.8);
-
-/// Yaw applied to the whole hand, in radians: `-45` degrees, the angle Minecraft
-/// turns the right arm by so the player sees the side of it rather than the
-/// back of their own hand.
-pub const BASE_YAW: f32 = -std::f32::consts::FRAC_PI_4;
-
-/// Size of the whole hand relative to its model.
-///
-/// The model is measured in sixteenths of a block, so an unscaled arm is only
-/// a third of a block tall; it is blown up here until it fills the corner the
-/// way a first-person viewmodel should.
-pub const BASE_SCALE: f32 = 1.5;
 
 /// Vertical field of view of the hand's own projection, in degrees.
 pub const HAND_FOV_DEGREES: f32 = 70.0;
@@ -253,61 +235,101 @@ pub(crate) fn strip_comments(source: &str) -> String {
     out
 }
 
-/// The matrix that places the arm in front of the camera.
+/// Reflection through the model's `XY` plane.
 ///
-/// Translation, then the `-45` degree yaw, then the uniform scale, with the
-/// animation innermost so a keyframe moves the arm within the hand's own space
-/// rather than in world space. Rotation order inside the animation is X, then Y,
-/// then Z, the order the model format lists them in.
-#[must_use]
-pub fn model_matrix(pose: &Pose) -> Mat4 {
-    let animated = Mat4::from_translation(pose.position * UNIT)
-        * Mat4::from_euler(
-            EulerRot::XYZ,
-            pose.rotation.x.to_radians(),
-            pose.rotation.y.to_radians(),
-            pose.rotation.z.to_radians(),
-        )
-        * Mat4::from_scale(pose.scale);
+/// The first-person hand is the player's own arm, and the player sees it from
+/// the front, so the model's `+Z` (behind the player) is the camera's `-Z` (in
+/// front of the eye). Reflecting the pose into that space is the only transform
+/// the hand adds to the animation file's numbers.
+fn hand_space() -> Mat4 {
+    Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
+}
 
-    Mat4::from_translation(BASE_TRANSLATE)
-        * Mat4::from_quat(Quat::from_euler(EulerRot::YXZ, BASE_YAW, 0.0, 0.0))
-        * Mat4::from_scale(Vec3::splat(BASE_SCALE))
-        * animated
+/// The matrix that places the arm in front of the camera for `pose`.
+///
+/// `pivot` is the bone's rotation origin in blocks - [`ArmBox::pivot`] times
+/// [`UNIT`], straight from the geometry file. The mesh is built around that
+/// pivot, so the arm turns about its shoulder rather than about the middle of
+/// the box.
+///
+/// Every number in the result comes from the files: `pose.position` is the
+/// keyframe's `position`, `pose.rotation` its `rotation`, `pose.scale` its
+/// `scale`. Nothing is added to them, and rotation order is the model format's
+/// `X`, then `Y`, then `Z`.
+#[must_use]
+pub fn model_matrix(pose: &Pose, pivot: Vec3) -> Mat4 {
+    let space = hand_space();
+    let rotation = Mat4::from_euler(
+        EulerRot::XYZ,
+        pose.rotation.x.to_radians(),
+        pose.rotation.y.to_radians(),
+        pose.rotation.z.to_radians(),
+    );
+    space
+        * Mat4::from_translation(pivot + pose.position * UNIT)
+        * rotation
+        * Mat4::from_scale(pose.scale)
+        * space
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::FRAC_PI_4;
+    use crate::hand::molang::Context;
 
-    #[test]
-    fn the_base_transform_is_the_viewmodel_one() {
-        assert_eq!(BASE_TRANSLATE, Vec3::new(0.5, -0.5, -0.8));
-        assert!((BASE_YAW + FRAC_PI_4).abs() < 1e-6, "yaw is -45 degrees");
-        assert!((BASE_SCALE - 1.5).abs() < 1e-6);
-        assert_eq!((HAND_FOV_DEGREES, HAND_NEAR, HAND_FAR), (70.0, 0.05, 100.0));
+    /// The pose the shipped files give the arm with nothing animating it: the
+    /// `empty_hand` pose, which is a constant.
+    fn rest_pose(assets: &HandAssets) -> Pose {
+        assets.clips.base.sample(0.0, &Context::at_time(0.0))
+    }
+
+    /// The matrix the arm is drawn with at rest.
+    fn rest(assets: &HandAssets) -> Mat4 {
+        model_matrix(&rest_pose(assets), assets.arm.pivot * UNIT)
     }
 
     #[test]
-    fn the_shoulder_pivot_lands_on_the_base_translate() {
-        let model = model_matrix(&Pose::default());
+    fn the_hand_adds_no_transform_of_its_own() {
+        assert_eq!((HAND_FOV_DEGREES, HAND_NEAR, HAND_FAR), (70.0, 0.05, 100.0));
+        // A zero pose leaves the mesh exactly where the model puts it: the only
+        // movement is the bone's own pivot, and the arm keeps its size.
+        let pivot = Vec3::new(-5.0, 22.0, 0.0) * UNIT;
+        let model = model_matrix(&Pose::default(), pivot);
         let origin = model.transform_point3(Vec3::ZERO);
-        assert!((origin - BASE_TRANSLATE).length() < 1e-5, "{origin:?}");
-        let x_axis = model.transform_vector3(Vec3::X);
-        assert!((x_axis.length() - BASE_SCALE).abs() < 1e-5, "{x_axis:?}");
+        assert!((origin - pivot).length() < 1e-5, "{origin:?}");
+        assert!((model.transform_vector3(Vec3::Y).length() - 1.0).abs() < 1e-5);
+        assert!(model.determinant() > 0.0, "the arm must not be inside out");
+    }
+
+    #[test]
+    fn the_shipped_base_pose_is_the_json_one() {
+        // No hand-written stand-in for vanilla's numbers: they are read out of
+        // `animation.player.first_person.empty_hand`.
+        let pose = rest_pose(&HandAssets::embedded());
+        assert_eq!(pose.position, Vec3::new(13.5, -10.0, 12.0));
+        assert!(
+            (pose.rotation - Vec3::new(95.0, -45.0, 115.0)).length() < 1e-4,
+            "{pose:?}"
+        );
+        assert_eq!(pose.scale, Vec3::ONE);
     }
 
     #[test]
     fn an_animation_rotation_moves_the_arm_around_its_pivot() {
-        let rest = model_matrix(&Pose::default());
-        let swung = model_matrix(&Pose {
-            rotation: Vec3::new(-60.0, 0.0, 0.0),
-            ..Pose::default()
-        });
+        let assets = HandAssets::embedded();
+        let rest = rest(&assets);
+        let swung = model_matrix(
+            &Pose {
+                rotation: Vec3::new(-60.0, 0.0, 0.0),
+                ..rest_pose(&assets)
+            },
+            assets.arm.pivot * UNIT,
+        );
         // The pivot itself does not move when the bone rotates.
-        let pivot = Vec3::ZERO;
-        assert!((rest.transform_point3(pivot) - swung.transform_point3(pivot)).length() < 1e-5);
+        let shoulder = Vec3::ZERO;
+        assert!(
+            (rest.transform_point3(shoulder) - swung.transform_point3(shoulder)).length() < 1e-5
+        );
         // A point down the arm does.
         let hand = Vec3::new(0.0, -0.25, 0.0);
         let moved = (rest.transform_point3(hand) - swung.transform_point3(hand)).length();
@@ -363,17 +385,24 @@ mod tests {
     }
 
     #[test]
-    fn the_animation_file_classifies_the_vanilla_clips() {
-        let clips = HandAssets::embedded().clips;
-        // The real file has a first-person swing; without it a tap would do
-        // nothing visible.
-        let attack = clips.of(AnimState::Attack);
+    fn the_animation_file_gives_the_vanilla_layers() {
+        let assets = HandAssets::embedded();
+        let rest = rest_pose(&assets);
+        // Walking adds the file's bob on top of the base pose.
         let mut animator = Animator::new();
-        animator.play(AnimState::Attack, attack.length * 0.5);
-        let pose = animator.pose(&clips);
+        animator.update(0.1, true, &assets.clips);
+        let walked = animator.pose(&assets.clips);
         assert!(
-            pose.rotation.length() > 1.0,
-            "the attack clip must rotate the arm: {pose:?}"
+            (walked.position - rest.position).length() > 1.0,
+            "the walk bob must move the arm: {walked:?}"
+        );
+        // And a tap adds its swing on top of the same pose.
+        animator.trigger_attack();
+        animator.update(0.1, false, &assets.clips);
+        let swung = animator.pose(&assets.clips);
+        assert!(
+            (swung.rotation.x - rest.rotation.x).abs() > 1.0,
+            "the attack clip must swing the arm: {swung:?}"
         );
     }
 
@@ -381,7 +410,7 @@ mod tests {
     fn the_arm_is_in_front_of_the_camera_and_on_screen() {
         let assets = HandAssets::embedded();
         let projection = hand_projection(1280, 720);
-        let model = model_matrix(&Pose::default());
+        let model = rest(&assets);
         let mut on_screen = 0;
         for vertex in &assets.mesh.vertices {
             let clip = projection * model * Vec3::from(vertex.position).extend(1.0);
@@ -402,31 +431,39 @@ mod tests {
     fn the_arm_fills_a_useful_part_of_the_frame() {
         let assets = HandAssets::embedded();
         let projection = hand_projection(1280, 720);
-        let model = model_matrix(&Pose::default());
+        let model = rest(&assets);
         let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
         let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
         for vertex in &assets.mesh.vertices {
             let clip = projection * model * Vec3::from(vertex.position).extend(1.0);
             let ndc = clip.truncate() / clip.w;
-            // Only the part that is actually on screen counts; the rest of the
-            // arm hangs below the frame.
-            let x = ndc.x.clamp(-1.0, 1.0);
-            let y = ndc.y.clamp(-1.0, 1.0);
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+            min_x = min_x.min(ndc.x);
+            max_x = max_x.max(ndc.x);
+            min_y = min_y.min(ndc.y);
+            max_y = max_y.max(ndc.y);
         }
-        // A foreground arm, not a speck in the corner: at least a sixth of the
-        // screen's height, and on the right-hand side where the right arm goes.
+        // The right arm, on the right-hand side and tall enough to read as a
+        // forearm. These are where the file's own numbers put it, so a wrong
+        // unit, scale or pivot shows up here at once.
+        assert!(min_x > 0.3, "the right arm must be on the right: {min_x}");
+        assert!(max_x > 0.6, "the arm is squeezed into the edge: {max_x}");
         assert!(
-            max_y - min_y >= 0.15,
+            max_y - min_y >= 0.4,
             "the visible arm is only {} of the screen tall",
             max_y - min_y
         );
-        assert!(min_x > 0.0, "the right arm must be on the right: {min_x}");
-        assert!(max_x > 0.3, "the arm is squeezed into the edge: {max_x}");
-        assert!(min_y < -0.9, "the arm should run off the bottom: {min_y}");
+        // The shoulder is one pivot and one `position` from the model origin,
+        // with nothing of the hand's own in between.
+        let shoulder = model.transform_point3(Vec3::ZERO);
+        assert!(
+            (shoulder.x - (13.5 - 5.0) * UNIT).abs() < 1e-4,
+            "{shoulder:?}"
+        );
+        assert!(
+            (shoulder.y - (-10.0 + 22.0) * UNIT).abs() < 1e-4,
+            "{shoulder:?}"
+        );
+        assert!((shoulder.z + 12.0 * UNIT).abs() < 1e-4, "{shoulder:?}");
     }
 
     #[test]

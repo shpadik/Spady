@@ -13,7 +13,7 @@
 
 use std::mem::size_of;
 
-use crate::hand::{model_matrix, HandAssets, HandVertex, Pose, TextureData};
+use crate::hand::{model_matrix, HandAssets, HandVertex, Pose, TextureData, UNIT};
 use glam::Mat4;
 
 /// Model matrix plus the hand projection, rebuilt every frame.
@@ -119,6 +119,9 @@ pub(crate) struct HandPass {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    /// The arm's rotation origin, in blocks, so a pose turns the arm about its
+    /// shoulder instead of about the corner of its box.
+    pivot: glam::Vec3,
 }
 
 impl HandPass {
@@ -296,12 +299,13 @@ impl HandPass {
             vertex_buffer,
             index_buffer,
             index_count: assets.mesh.indices.len() as u32,
+            pivot: assets.arm.pivot * UNIT,
         }
     }
 
     /// Uploads the pose for this frame.
     pub(crate) fn set(&self, queue: &wgpu::Queue, projection: Mat4, pose: &Pose) {
-        let model = model_matrix(pose);
+        let model = model_matrix(pose, self.pivot);
         queue.write_buffer(
             &self.uniform,
             0,

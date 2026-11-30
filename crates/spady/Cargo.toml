@@ -49,6 +49,11 @@ apk_name = "spady"
 # the notch from leaving a black bar beside the world in landscape.
 resources = "android-res"
 
+# The APK's `versionName` is the package version (the workspace's 0.1.1) and its
+# `versionCode` is derived from it, so a version bump is what makes Android
+# accept a new build as an update. cargo-apk 0.10 panics outright if
+# `version_code` or `version_name` appear here, so they are deliberately absent.
+
 # cargo-apk 0.10.x reads application attributes from a nested `application`
 # table. Keeping native libraries extractable avoids the installer requiring
 # the `.so` to be page-aligned inside the APK; cargo-apk's zipalign does not
@@ -58,6 +63,16 @@ resources = "android-res"
 extract_native_libs = true
 # No title bar and no status bar. The theme lives in `android-res/values`.
 theme = "@style/SpadyTheme"
+
+# Sign a `dev` build with a fixed key. Left alone, cargo-apk generates a fresh
+# debug keystore for every build, and Android treats a differently signed APK as
+# a different application, so every update demanded an uninstall first. This is
+# the standard Android debug key (alias `androiddebugkey`, password `android`),
+# committed on purpose: it protects nothing, and reusing it is what lets a new
+# APK install straight over the old one.
+[package.metadata.android.signing.dev]
+path = "android-keystore/debug.keystore"
+keystore_password = "android"
 
 # The SDK versions belong in a nested `sdk` table; cargo-apk falls back to
 # target SDK 30 when they are placed at the root.

@@ -338,7 +338,7 @@ fn render_cpu(
 fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[f32; 3]]) {
     const AMBIENT: f32 = 0.62;
 
-    let model = spady::hand::model_matrix(frame.pose);
+    let model = spady::hand::model_matrix(frame.pose, frame.assets.arm.pivot * spady::hand::UNIT);
     let view_projection = frame.projection * model;
     let light = Vec3::new(-0.35, 0.55, -0.75).normalize();
     // A fresh buffer: the hand's own pass clears depth before it draws.

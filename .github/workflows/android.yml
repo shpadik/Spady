@@ -59,6 +59,16 @@ jobs:
         # on devices that reject cargo-apk's non-page-aligned shared libraries.
         run: cargo install cargo-apk --version 0.10.0 --locked
 
+      - name: Install the committed debug keystore
+        # A fresh runner has no `$HOME/.android/debug.keystore`, and cargo-apk
+        # creates a new one whenever that file is missing. A new key means a new
+        # signature, which Android reads as a different app and refuses to
+        # install over the old one. Seeding the default location with the
+        # key committed to the repository keeps every build signed identically.
+        run: |
+          mkdir -p "$HOME/.android"
+          cp crates/spady/android-keystore/debug.keystore "$HOME/.android/debug.keystore"
+
       - name: Build APK
         working-directory: crates/spady
         env:
@@ -73,10 +83,10 @@ jobs:
           # easier to download and install, so drop it. This changes only the
           # CI build; local dev builds keep their debug info.
           CARGO_PROFILE_DEV_DEBUG: "false"
-        # No `--release`: cargo-apk requires an explicitly configured keystore
-        # for any profile other than `dev`, so a release build fails at the very
-        # end with "Configure a release keystore". The dev profile generates a
-        # debug.keystore itself and still emits a runnable APK.
+        # No `--release`: a release build needs a release keystore, and this one
+        # is signed with the debug key above. The dev profile still emits a
+        # runnable APK, and because that key never changes, installing a new
+        # build over an old one is an update rather than a signature clash.
         #
         # `--lib` is required: cargo-apk 0.10 builds every target it finds, and
         # this package also has a desktop `[[bin]]`. It looks for a cdylib for
