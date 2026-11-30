@@ -98,13 +98,20 @@ const SPAWN_HEIGHT: f32 = 20.0;
 
 /// Concatenates every chunk mesh into one vertex/index pair whose indices are
 /// rebased to the combined vertex array.
-pub fn flatten(mesh: &WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
+///
+/// Each chunk's buffers are moved out and dropped as they are copied, so a
+/// world too large for its geometry to exist twice over never has to: peak
+/// memory is the combined arrays plus one chunk, not two whole worlds.
+pub fn flatten(mesh: &mut WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
     let mut vertices = Vec::with_capacity(mesh.vertex_count);
     let mut indices = Vec::with_capacity(mesh.triangle_count * 3);
-    for chunk in &mesh.chunks {
+    for chunk in &mut mesh.chunks {
         let offset = vertices.len() as u32;
-        vertices.extend_from_slice(&chunk.mesh.vertices);
-        indices.extend(chunk.mesh.indices.iter().map(|index| index + offset));
+        let mut chunk_vertices = std::mem::take(&mut chunk.mesh.vertices);
+        vertices.append(&mut chunk_vertices);
+        for index in std::mem::take(&mut chunk.mesh.indices) {
+            indices.push(index + offset);
+        }
     }
     (vertices, indices)
 }
@@ -256,9 +263,9 @@ impl App {
     }
 
     /// Uploads an arrived world and puts the player on top of it.
-    fn adopt_world(&mut self, world: LoadedWorld) {
+    fn adopt_world(&mut self, mut world: LoadedWorld) {
         let start = Instant::now();
-        let (vertices, indices) = flatten(&world.mesh);
+        let (vertices, indices) = flatten(&mut world.mesh);
         log::info!(
             "Flattened {} chunks into {} vertices and {} indices in {} ms",
             world.mesh.chunks.len(),

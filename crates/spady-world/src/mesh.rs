@@ -167,6 +167,29 @@ fn subchunk_origin(x: i32, z: i32, index: i8) -> Vec3 {
     Vec3::new(x as f32 * edge, index as f32 * edge, z as f32 * edge)
 }
 
+/// Reusable working memory for meshing one layer after another.
+///
+/// The voxel grid and the quad buffer are both thousands of elements, and a
+/// world holds thousands of layers. Building them per layer spends more time on
+/// allocation and initialisation than on the meshing itself, so each meshing
+/// thread keeps one [`Scratch`] and reuses it for every layer it handles.
+struct Scratch {
+    /// The padded 18x18x18 grid `block-mesh` walks.
+    voxels: [VoxelCell; PaddedShape::SIZE as usize],
+    /// The quads the greedy pass fills. Its per-face vectors keep their capacity
+    /// across resets.
+    quads: GreedyQuadsBuffer,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            voxels: [VoxelCell(AIR_BLOCK_ID); PaddedShape::SIZE as usize],
+            quads: GreedyQuadsBuffer::new(PaddedShape::SIZE as usize),
+        }
+    }
+}
+
 /// Greedy-meshes one storage layer, placing the result at `origin`.
 ///
 /// Returns an empty mesh if `layer.block_grid` is not [`BLOCKS_PER_SUBCHUNK`]
@@ -174,11 +197,23 @@ fn subchunk_origin(x: i32, z: i32, index: i8) -> Vec3 {
 #[must_use]
 pub fn mesh_layer(layer: &SubchunkLayer, origin: Vec3) -> Mesh {
     let mut mesh = Mesh::default();
+    mesh_layer_into(layer, origin, &mut Scratch::new(), &mut mesh);
+    mesh
+}
+
+/// Greedy-meshes one storage layer, appending it to `out`.
+///
+/// Appending rather than returning a mesh of its own lets a whole subchunk's
+/// layers land in one buffer without being copied a second time. Indices are
+/// rebased as they are written, so they stay correct wherever the layer starts.
+fn mesh_layer_into(layer: &SubchunkLayer, origin: Vec3, scratch: &mut Scratch, out: &mut Mesh) {
     if layer.block_grid.len() != BLOCKS_PER_SUBCHUNK {
-        return mesh;
+        return;
     }
 
-    let mut voxels = [VoxelCell(AIR_BLOCK_ID); PaddedShape::SIZE as usize];
+    let Scratch { voxels, quads } = scratch;
+    // A reused grid still holds the previous layer's blocks.
+    voxels.fill(VoxelCell(AIR_BLOCK_ID));
     for x in 0..BLOCK_EXTENT {
         for y in 0..BLOCK_EXTENT {
             for z in 0..BLOCK_EXTENT {
@@ -192,29 +227,34 @@ pub fn mesh_layer(layer: &SubchunkLayer, origin: Vec3) -> Mesh {
         }
     }
 
-    let mut buffer = GreedyQuadsBuffer::new(voxels.len());
     greedy_quads(
-        &voxels,
+        voxels,
         &PaddedShape {},
         [0, 0, 0],
         [PADDED_EXTENT - 1; 3],
         &RIGHT_HANDED_Y_UP_CONFIG.faces,
-        &mut buffer,
+        quads,
     );
 
-    for (face, quads) in RIGHT_HANDED_Y_UP_CONFIG
+    // Reserve the whole layer up front: four vertices and six indices per quad,
+    // known before any of them is written.
+    let quad_count = quads.quads.num_quads();
+    out.vertices.reserve(quad_count * 4);
+    out.indices.reserve(quad_count * 6);
+
+    for (face, face_quads) in RIGHT_HANDED_Y_UP_CONFIG
         .faces
         .iter()
-        .zip(buffer.quads.groups.iter())
+        .zip(quads.quads.groups.iter())
     {
         let normal = Vec3::from(face.quad_mesh_normals()[0]);
-        for quad in quads {
+        for quad in face_quads {
             // Every voxel in a quad shares this merge value, so reading it from
             // the quad's minimum voxel names the whole quad.
             let block_id = voxels[PaddedShape::linearize(quad.minimum) as usize].0;
-            let start = mesh.vertices.len() as u32;
+            let start = out.vertices.len() as u32;
             for position in face.quad_mesh_positions(quad, 1.0) {
-                mesh.vertices.push(MeshVertex {
+                out.vertices.push(MeshVertex {
                     // `block_mesh` works in padded coordinates; shifting by the
                     // padding puts the subchunk's minimum corner at `origin`.
                     position: origin + (Vec3::from(position) - Vec3::ONE),
@@ -222,25 +262,24 @@ pub fn mesh_layer(layer: &SubchunkLayer, origin: Vec3) -> Mesh {
                     block_id: u32::from(block_id),
                 });
             }
-            mesh.indices
+            out.indices
                 .extend_from_slice(&face.quad_mesh_indices(start));
         }
     }
-
-    mesh
 }
 
 /// Meshes every layer of one subchunk into a single buffer.
 #[must_use]
 pub fn mesh_chunk(chunk: &ChunkData) -> ChunkMesh {
+    mesh_chunk_with(chunk, &mut Scratch::new())
+}
+
+/// Meshes one subchunk, reusing `scratch` for every one of its layers.
+fn mesh_chunk_with(chunk: &ChunkData, scratch: &mut Scratch) -> ChunkMesh {
     let origin = subchunk_origin(chunk.x, chunk.z, chunk.index);
     let mut mesh = Mesh::default();
     for layer in &chunk.layers {
-        let layer_mesh = mesh_layer(layer, origin);
-        let offset = mesh.vertices.len() as u32;
-        mesh.vertices.extend_from_slice(&layer_mesh.vertices);
-        mesh.indices
-            .extend(layer_mesh.indices.iter().map(|index| index + offset));
+        mesh_layer_into(layer, origin, scratch, &mut mesh);
     }
 
     ChunkMesh {
@@ -252,10 +291,14 @@ pub fn mesh_chunk(chunk: &ChunkData) -> ChunkMesh {
 }
 
 /// Meshes every subchunk of a loaded world.
+///
+/// Chunks are independent, so the work is split across the machine's cores and
+/// reassembled in the original order. Nothing after this step depends on the
+/// thread count, so the resulting mesh is identical to a single-threaded one.
 #[must_use]
 pub fn mesh_world(world: &SpadyWorld) -> WorldMesh {
     let started = Instant::now();
-    let chunks: Vec<ChunkMesh> = world.chunks.iter().map(mesh_chunk).collect();
+    let chunks = mesh_all(&world.chunks);
     let mesh_ms = started.elapsed().as_millis();
 
     WorldMesh {
@@ -265,6 +308,44 @@ pub fn mesh_world(world: &SpadyWorld) -> WorldMesh {
         chunks,
         mesh_ms,
     }
+}
+
+/// Meshes `chunks` on every core that has enough work to justify one.
+fn mesh_all(chunks: &[ChunkData]) -> Vec<ChunkMesh> {
+    /// Chunks per worker below which one thread is faster: a worker builds its
+    /// own scratch buffers, and the mesh it returns has to be handed back.
+    const MIN_CHUNKS_PER_WORKER: usize = 8;
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(chunks.len() / MIN_CHUNKS_PER_WORKER);
+    if workers <= 1 {
+        return mesh_range(chunks);
+    }
+
+    let per_worker = chunks.len().div_ceil(workers);
+    let mut chunks_out = Vec::with_capacity(chunks.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = chunks
+            .chunks(per_worker)
+            .map(|slice| scope.spawn(move || mesh_range(slice)))
+            .collect();
+        for worker in workers {
+            // A panic in a worker is a bug in the mesher; passing the chunks it
+            // was holding back as if nothing happened would hide it.
+            chunks_out.extend(worker.join().expect("a meshing thread panicked"));
+        }
+    });
+    chunks_out
+}
+
+/// Meshes a contiguous run of chunks with one set of scratch buffers.
+fn mesh_range(chunks: &[ChunkData]) -> Vec<ChunkMesh> {
+    let mut scratch = Scratch::new();
+    chunks
+        .iter()
+        .map(|chunk| mesh_chunk_with(chunk, &mut scratch))
+        .collect()
 }
 
 #[cfg(test)]
@@ -456,6 +537,41 @@ mod tests {
                     && vertex.position.cmple(origin + Vec3::ONE).all(),
                 "vertex {:?} outside the first block",
                 vertex.position
+            );
+        }
+    }
+
+    #[test]
+    fn every_triangle_winds_outwards_around_its_normal() {
+        // The renderer culls back faces, so every triangle has to wind
+        // counter-clockwise when seen from the front. That is exactly the
+        // condition `(b - a) x (c - a)` pointing along the surface normal in a
+        // right-handed space, which is checkable without a GPU.
+        let mut blocks = Vec::new();
+        for x in 0..4 {
+            for y in 0..4 {
+                for z in 0..4 {
+                    blocks.push((x, y, z, 1));
+                }
+            }
+        }
+        // A detached block and a different material give the greedy quads
+        // every face direction and both merge paths.
+        blocks.push((7, 0, 0, 2));
+        blocks.push((8, 0, 0, WATER_BLOCK_ID));
+        let mesh = mesh_layer(&layer_of(grid_with(&blocks)), Vec3::ZERO);
+        assert!(mesh.quad_count() > 6);
+
+        for triangle in mesh.indices.chunks_exact(3) {
+            let a = mesh.vertices[triangle[0] as usize];
+            let b = mesh.vertices[triangle[1] as usize];
+            let c = mesh.vertices[triangle[2] as usize];
+            let facing = (b.position - a.position).cross(c.position - a.position);
+            assert!(
+                facing.dot(a.normal) > 0.0,
+                "triangle {triangle:?} faces {:?}, not its normal {:?}",
+                facing,
+                a.normal
             );
         }
     }

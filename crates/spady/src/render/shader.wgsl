@@ -1,5 +1,10 @@
 // Flat-colour rendering for Spady: one colour per block ID plus a fixed
 // directional light so the block shapes read as 3D.
+//
+// Lighting is evaluated per vertex, not per fragment. A greedy quad has one
+// normal and one block colour, so every fragment of it would repeat exactly the
+// same arithmetic; doing it once per corner instead leaves the fragment shader
+// with nothing but a write, which is what a phone's fill rate wants.
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -16,8 +21,7 @@ struct VertexInput {
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) color: vec3<f32>,
+    @location(0) color: vec3<f32>,
 };
 
 // Direction the sunlight travels from, in world space.
@@ -60,15 +64,15 @@ fn block_color(id: u32) -> vec3<f32> {
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
-    out.normal = in.normal;
-    out.color = block_color(in.block_id);
+    // Normals arrive unit length from the mesher; normalizing again is cheap
+    // here and keeps a hand-built mesh from shading wrongly.
+    let lambert = max(dot(normalize(in.normal), normalize(LIGHT_DIRECTION)), 0.0);
+    let shade = AMBIENT + (1.0 - AMBIENT) * lambert;
+    out.color = block_color(in.block_id) * shade;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let light = normalize(LIGHT_DIRECTION);
-    let lambert = max(dot(normalize(in.normal), light), 0.0);
-    let shade = AMBIENT + (1.0 - AMBIENT) * lambert;
-    return vec4<f32>(in.color * shade, 1.0);
+    return vec4<f32>(in.color, 1.0);
 }

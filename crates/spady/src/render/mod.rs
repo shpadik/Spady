@@ -843,10 +843,12 @@ fn create_frame_targets(device: &wgpu::Device, format: wgpu::TextureFormat) -> F
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
-            // Back-face culling stays off until the quad winding has been
-            // confirmed on screen; depth testing already hides the interior
-            // faces of a closed mesh.
-            cull_mode: None,
+            // Every quad is emitted winding counter-clockwise around its
+            // outward normal, which `every_triangle_winds_outwards_around_its_normal`
+            // in `spady-world` checks. So the half of the world that faces away
+            // from the camera can be dropped before it is rasterised, instead of
+            // being shaded only to fail the depth test.
+            cull_mode: Some(wgpu::Face::Back),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,

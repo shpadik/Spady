@@ -96,11 +96,11 @@ fn main() -> ExitCode {
 
 fn run(options: &Options) -> Result<(), String> {
     let world_path = options.world.clone();
-    let world = spady::spawn_load(vec![world_path])
+    let mut world = spady::spawn_load(vec![world_path])
         .recv()
         .map_err(|error| format!("the loader thread ended: {error}"))??;
 
-    let (vertices, indices) = spady::flatten(&world.mesh);
+    let (vertices, indices) = spady::flatten(&mut world.mesh);
     let bounds = WorldBounds::of(&vertices);
     println!(
         "{} chunks, {} vertices, {} indices, bounds {:?}..{:?}",
