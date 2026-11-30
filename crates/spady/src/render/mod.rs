@@ -21,18 +21,28 @@
 //! into fresh buffers, and [`Renderer::set_view`] then takes the camera matrix
 //! that [`crate::player::Player`] rebuilds every frame.
 //!
+//! # The first-person hand
+//!
+//! After the world, a second pass clears the depth buffer and draws the arm from
+//! [`crate::hand`] over everything else. Clearing depth is what keeps the hand
+//! in front of a wall the player is touching, and drawing it in its own pass
+//! means it shares no transform with the world.
+//!
 //! # Frame rate
 //!
 //! The surface presents without waiting for vertical sync, so the frame rate is
 //! limited by the device rather than by the display's refresh, and the current
 //! rate is drawn in the corner by [`hud`].
 
+mod hand;
 mod hud;
 
 use std::error::Error;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use self::hand::HandPass;
+use crate::hand::{HandAssets, Pose};
 use hud::Hud;
 
 use glam::{Mat4, Vec3};
@@ -180,6 +190,8 @@ pub struct Renderer {
     surface: Option<SurfaceState>,
     /// Set when drawing without a window, for tests and screenshots.
     offscreen: Option<Offscreen>,
+    /// The arm, drawn in front of everything.
+    hand: HandPass,
     /// The corner readout, and the rate it last showed.
     hud: Hud,
     fps: f32,
@@ -196,7 +208,7 @@ impl Renderer {
     ///
     /// Returns an error if the window cannot provide a surface, no adapter can
     /// present to it, or the device cannot be created.
-    pub fn new(window: Arc<Window>) -> Result<Self, Box<dyn Error>> {
+    pub fn new(window: Arc<Window>, hand_assets: &HandAssets) -> Result<Self, Box<dyn Error>> {
         let size = window.inner_size();
         // Vulkan is the fast path on Snapdragon and Mali, and GLES is the
         // fallback for devices whose Vulkan driver is missing or rejected. Both
@@ -244,6 +256,7 @@ impl Renderer {
             bind_group,
             hud,
         } = create_frame_targets(&device, format);
+        let hand = HandPass::new(&device, &queue, format, hand_assets);
         let mut renderer = Self {
             instance,
             adapter,
@@ -255,6 +268,7 @@ impl Renderer {
             bind_group,
             surface: None,
             offscreen: None,
+            hand,
             hud,
             fps: 0.0,
         };
@@ -274,7 +288,11 @@ impl Renderer {
     ///
     /// Returns an error if no adapter is available or the device cannot be
     /// created.
-    pub fn new_headless(width: u32, height: u32) -> Result<Self, Box<dyn Error>> {
+    pub fn new_headless(
+        width: u32,
+        height: u32,
+        hand_assets: &HandAssets,
+    ) -> Result<Self, Box<dyn Error>> {
         let width = width.max(1);
         let height = height.max(1);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -305,6 +323,7 @@ impl Renderer {
             bind_group,
             hud,
         } = create_frame_targets(&device, OFFSCREEN_FORMAT);
+        let hand = HandPass::new(&device, &queue, OFFSCREEN_FORMAT, hand_assets);
 
         let colour = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen colour"),
@@ -351,6 +370,7 @@ impl Renderer {
                 width,
                 height,
             }),
+            hand,
             hud,
             fps: 0.0,
         })
@@ -473,6 +493,14 @@ impl Renderer {
     /// renderer just draws whatever number it was last given.
     pub fn set_fps(&mut self, fps: f32) {
         self.fps = fps;
+    }
+
+    /// Uploads the arm's projection and pose for the frame about to be drawn.
+    ///
+    /// `projection` is the camera's perspective matrix without the view, because
+    /// the hand is already in camera space.
+    pub fn set_hand(&mut self, projection: Mat4, pose: &Pose) {
+        self.hand.set(&self.queue, projection, pose);
     }
 
     /// Uploads the view-projection matrix for the frame about to be drawn.
@@ -669,6 +697,35 @@ impl Renderer {
                 pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
             }
+        }
+
+        // The arm is drawn after the world, with the depth buffer cleared, so it
+        // is never hidden by a block the player is standing against.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hand pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: colour,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.hand.draw(&mut pass);
         }
 
         // The readout is a separate pass so it can ignore depth and blend over

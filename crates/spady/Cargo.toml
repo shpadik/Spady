@@ -14,6 +14,13 @@ bytemuck.workspace = true
 glam.workspace = true
 # Progress and error records; routed to logcat on Android by `src/logging.rs`.
 log = "0.4"
+# The first-person hand is described by Mojang's own model, animation and skin
+# files, which are JSON and PNG rather than anything binary.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Only PNG is needed: `hand.png` is the skin texture. Keeping the default
+# features off avoids pulling in every codec for the Android build.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Only the Android build has a logcat to write to.
 [target.'cfg(target_os = "android")'.dependencies]

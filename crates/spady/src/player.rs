@@ -95,13 +95,25 @@ impl Player {
     /// View-projection matrix for a `width` x `height` viewport.
     #[must_use]
     pub fn view_projection(&self, width: u32, height: u32) -> Mat4 {
+        self.projection(width, height) * self.view()
+    }
+
+    /// Projection matrix for a `width` x `height` viewport, without the view.
+    ///
+    /// The first-person hand is drawn in camera space, so it needs the
+    /// projection on its own: its own vertices are already relative to the eye.
+    #[must_use]
+    pub fn projection(&self, width: u32, height: u32) -> Mat4 {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
-        let view = Mat4::look_to_rh(self.position, self.direction(), Vec3::Y);
         // `perspective_rh` maps depth to wgpu's 0..1 clip range, unlike the
         // OpenGL variant which expects -1..1.
-        let projection =
-            Mat4::perspective_rh(FIELD_OF_VIEW_DEGREES.to_radians(), aspect, NEAR, FAR);
-        projection * view
+        Mat4::perspective_rh(FIELD_OF_VIEW_DEGREES.to_radians(), aspect, NEAR, FAR)
+    }
+
+    /// World-to-view matrix.
+    #[must_use]
+    pub fn view(&self) -> Mat4 {
+        Mat4::look_to_rh(self.position, self.direction(), Vec3::Y)
     }
 }
 

@@ -29,7 +29,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match spady::run(world, event_loop) {
+    // The desktop build looks for the hand's files in the checked-out data
+    // directory and next to the executable, so a run without an Android device
+    // still shows the real arm if the files have been copied in.
+    let hand_directories = spady::hand::HandAssets::default_directories();
+    match spady::run(world, hand_directories, event_loop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
