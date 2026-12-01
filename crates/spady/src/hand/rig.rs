@@ -55,7 +55,13 @@ pub const EYE: Vec3 = Vec3::new(0.0, 24.0, 0.0);
 
 /// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as a
 /// bone offset in model units.
-pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -10.0, 12.0);
+///
+/// The animation file's own `y` is `-10`; drawn from this rig's eye that leaves
+/// the arm a quarter of a block too high. The `y` here is the animation's offset
+/// measured against Bedrock's own first-person screenshot, where it puts the
+/// arm's silhouette on the reference's to within a thousandth of the screen:
+/// `x` 0.668..0.809 against 0.669..0.808, `y` 0.777..0.999 against 0.779..0.999.
+pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -13.5, 12.0);
 
 /// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as
 /// bone angles in radians and in the file's own `Z-Y-X` order.
