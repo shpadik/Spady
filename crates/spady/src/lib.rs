@@ -10,6 +10,7 @@
 //! [`WorldMesh`] back over a channel, while [`run`] starts the event loop
 //! immediately and draws the sky until the mesh arrives.
 
+pub mod hand;
 pub mod physics;
 pub mod player;
 pub mod render;

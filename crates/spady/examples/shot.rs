@@ -24,9 +24,16 @@
 //!   --look YAW PITCH camera angles in degrees, default 0 -15
 //!   --ticks N        step the physics N times before drawing, default 0
 //!   --fps F          number the HUD shows, default 240
+//!   --hand STATE     idle (default), walk, attack, or none
+//!   --hand-time S    seconds into the hand clip, default 0.6
 //!   --no-physics     leave the body at the camera position
 //!   --gpu            draw with wgpu instead of the CPU rasterizer
 //! ```
+//!
+//! The hand comes from the same compiled-in model, skin and animation the game
+//! uses, through [`spady::hand::HandAssets`], and is drawn here with the same
+//! transform, projection and texture sampling, so a frame shows the arm the
+//! phone would show.
 //!
 //! The output is raw RGBA, one row after another, top row first; convert it
 //! with `scripts/rgba-to-png.py`.
@@ -37,7 +44,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use spady::hand::{AnimState, Animator, HandAssets, Mesh, Pose, TextureData};
 use spady::physics::{Body, Collision};
 use spady::player::{Player, EYE_HEIGHT};
 use spady::render::{Renderer, RgbaImage, WorldBounds};
@@ -56,6 +64,10 @@ struct Options {
     fps: f32,
     physics_drives_camera: bool,
     gpu: bool,
+    /// Which hand clip to draw, or `None` for a frame without the arm.
+    hand: Option<AnimState>,
+    /// Seconds into that clip.
+    hand_time: f32,
 }
 
 /// Where the camera begins.
@@ -125,20 +137,67 @@ fn run(options: &Options) -> Result<(), String> {
     );
     report_box(&body, &world.collision);
 
+    let hand_assets = HandAssets::embedded();
+    let arm = &hand_assets.model.bones[hand_assets.arm];
+    println!(
+        "hand: bone {} pivot {:?}, {} boxes, UV {:?}, skin {}x{}",
+        arm.name,
+        arm.pivot,
+        arm.cubes.len(),
+        arm.cubes.first().map(|cube| cube.uv),
+        hand_assets.texture.width,
+        hand_assets.texture.height
+    );
+    println!(
+        "hand: model texture {}x{}, eye {:?}, {} vertices in the arm's subtree",
+        hand_assets.model.texture_width,
+        hand_assets.model.texture_height,
+        hand_assets.eye(),
+        hand_assets.mesh.vertices.len()
+    );
+    let pose = match options.hand {
+        Some(state) => {
+            let mut animator = Animator::new();
+            animator.play(state, options.hand_time);
+            let pose = animator.pose(&hand_assets.clips);
+            println!(
+                "hand {} at {:.2}s: rotation {:?} position {:?} scale {:?}",
+                state.name(),
+                options.hand_time,
+                pose.rotation,
+                pose.position,
+                pose.scale
+            );
+            pose
+        }
+        None => Pose::default(),
+    };
+
     let view_projection = player.view_projection(options.width, options.height);
+    let projection = spady::hand::hand_projection(options.width, options.height);
     let image = if options.gpu {
-        let mut renderer = Renderer::new_headless(options.width, options.height)
+        let mut renderer = Renderer::new_headless(options.width, options.height, &hand_assets)
             .map_err(|error| format!("could not start the headless renderer: {error}"))?;
         renderer.set_geometry(&vertices, &indices);
         renderer.set_fps(options.fps);
         renderer.set_view(view_projection);
+        renderer.set_hand(projection, &pose);
         renderer.render_to_rgba()?
     } else {
         println!("rasterizing {} triangles on the CPU", indices.len() / 3);
+        // The arm is posed on the CPU first, exactly as the renderer does, so
+        // the preview draws the code path that ships.
+        let posed = options.hand.map(|_| hand_assets.posed(&pose));
+        let hand = posed.as_ref().map(|mesh| HandFrame {
+            mesh,
+            texture: &hand_assets.texture,
+            projection,
+        });
         render_cpu(
             &vertices,
             &indices,
             view_projection,
+            hand,
             options.width,
             options.height,
         )
@@ -204,6 +263,14 @@ fn settle(body: &mut Body, player: &mut Player, collision: &Collision, ticks: u3
     }
 }
 
+/// The hand to draw in a CPU frame.
+struct HandFrame<'a> {
+    /// The arm's subtree, already posed into camera space.
+    mesh: &'a Mesh,
+    texture: &'a TextureData,
+    projection: Mat4,
+}
+
 /// Draws the mesh on the CPU into an image.
 ///
 /// This mirrors `render/shader.wgsl` — the same block palette, the same single
@@ -215,6 +282,7 @@ fn render_cpu(
     vertices: &[MeshVertex],
     indices: &[u32],
     view_projection: Mat4,
+    hand: Option<HandFrame<'_>>,
     width: u32,
     height: u32,
 ) -> RgbaImage {
@@ -257,6 +325,12 @@ fn render_cpu(
         }
     }
 
+    // The hand pass runs after the world and clears the depth buffer, which is
+    // what puts the arm in front of a wall the player is touching.
+    if let Some(frame) = hand {
+        draw_hand_cpu(&frame, width, height, &mut colour);
+    }
+
     let mut pixels = Vec::with_capacity(width * height * 4);
     for c in colour {
         pixels.push(encode_srgb(c[0]));
@@ -268,6 +342,183 @@ fn render_cpu(
         width: width as u32,
         height: height as u32,
         pixels,
+    }
+}
+
+/// Draws the first-person arm the way `render/hand.wgsl` does: same camera-space
+/// vertices, same projection, same texture and the same key light.
+fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[f32; 3]]) {
+    const AMBIENT: f32 = 0.62;
+
+    let projection = frame.projection;
+    let light = Vec3::new(-0.35, 0.55, -0.75).normalize();
+    // A fresh buffer: the hand's own pass clears depth before it draws.
+    let mut depth = vec![0.0_f32; width * height];
+
+    for triangle in frame.mesh.indices.chunks_exact(3) {
+        let corners = [0_usize, 1, 2].map(|slot| frame.mesh.vertices[triangle[slot] as usize]);
+        // The normal is already in camera space, flipped where the mirror
+        // reversed the face, so the shader's lambert is all that is left.
+        let normal = Vec3::from(corners[0].normal).normalize_or_zero();
+        let shade = AMBIENT + (1.0 - AMBIENT) * normal.dot(light).max(0.0);
+        let points = corners.map(|corner| ClipVertex {
+            clip: projection * Vec3::from(corner.position).extend(1.0),
+            uv: corner.uv,
+        });
+
+        let piece = clip_near_uv(points);
+        for fan in 1..piece.len().saturating_sub(1) {
+            draw_textured_triangle(
+                [piece[0], piece[fan], piece[fan + 1]],
+                shade,
+                frame.texture,
+                width,
+                height,
+                colour,
+                &mut depth,
+            );
+        }
+    }
+}
+
+/// A clip-space point with the texture coordinate that belongs to it.
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    clip: Vec4,
+    uv: [f32; 2],
+}
+
+/// Clips a triangle against the near plane, interpolating texture coordinates.
+fn clip_near_uv(points: [ClipVertex; 3]) -> Vec<ClipVertex> {
+    let mut inside = Vec::with_capacity(4);
+    for index in 0..3 {
+        let current = points[index];
+        let next = points[(index + 1) % 3];
+        let current_in = current.clip.z >= 0.0;
+        let next_in = next.clip.z >= 0.0;
+        if current_in {
+            inside.push(current);
+        }
+        if current_in != next_in {
+            let t = current.clip.z / (current.clip.z - next.clip.z);
+            inside.push(ClipVertex {
+                clip: current.clip + (next.clip - current.clip) * t,
+                uv: [
+                    current.uv[0] + (next.uv[0] - current.uv[0]) * t,
+                    current.uv[1] + (next.uv[1] - current.uv[1]) * t,
+                ],
+            });
+        }
+    }
+    inside
+}
+
+/// Rasterizes one textured, shaded triangle with perspective-correct UVs.
+fn draw_textured_triangle(
+    points: [ClipVertex; 3],
+    shade: f32,
+    texture: &TextureData,
+    width: usize,
+    height: usize,
+    colour: &mut [[f32; 3]],
+    depth: &mut [f32],
+) {
+    let mut screen = [(0.0_f32, 0.0_f32, 0.0_f32, [0.0_f32; 2]); 3];
+    for (slot, point) in screen.iter_mut().zip(points) {
+        if point.clip.w <= 0.0 {
+            return;
+        }
+        let inverse_w = 1.0 / point.clip.w;
+        let ndc = point.clip.truncate() * inverse_w;
+        *slot = (
+            (ndc.x * 0.5 + 0.5) * width as f32,
+            (0.5 - ndc.y * 0.5) * height as f32,
+            inverse_w,
+            point.uv,
+        );
+    }
+
+    let area = (screen[1].0 - screen[0].0) * (screen[2].1 - screen[0].1)
+        - (screen[2].0 - screen[0].0) * (screen[1].1 - screen[0].1);
+    if area.abs() < 1e-6 {
+        return;
+    }
+
+    let min_x = screen
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as usize;
+    let max_x = (screen
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(width as f32)) as usize;
+    let min_y = screen
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as usize;
+    let max_y = (screen
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(height as f32)) as usize;
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let w0 = ((screen[1].0 - px) * (screen[2].1 - py)
+                - (screen[2].0 - px) * (screen[1].1 - py))
+                / area;
+            let w1 = ((screen[2].0 - px) * (screen[0].1 - py)
+                - (screen[0].0 - px) * (screen[2].1 - py))
+                / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let inverse_w = w0 * screen[0].2 + w1 * screen[1].2 + w2 * screen[2].2;
+            let index = y * width + x;
+            if inverse_w <= depth[index] {
+                continue;
+            }
+            depth[index] = inverse_w;
+
+            let u = (w0 * screen[0].3[0] * screen[0].2
+                + w1 * screen[1].3[0] * screen[1].2
+                + w2 * screen[2].3[0] * screen[2].2)
+                / inverse_w;
+            let v = (w0 * screen[0].3[1] * screen[0].2
+                + w1 * screen[1].3[1] * screen[1].2
+                + w2 * screen[2].3[1] * screen[2].2)
+                / inverse_w;
+            let texel = texture.texel(u, v);
+            if texel[3] < 26 {
+                // The shader discards transparent skin texels too.
+                continue;
+            }
+            colour[index] = [
+                decode_srgb(texel[0]) * shade,
+                decode_srgb(texel[1]) * shade,
+                decode_srgb(texel[2]) * shade,
+            ];
+        }
+    }
+}
+
+/// sRGB byte to linear, matching what sampling an sRGB texture does.
+fn decode_srgb(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
     }
 }
 
@@ -416,6 +667,8 @@ fn parse_args() -> Option<Options> {
         fps: 240.0,
         physics_drives_camera: true,
         gpu: false,
+        hand: Some(AnimState::Idle),
+        hand_time: 0.6,
     };
 
     while let Some(flag) = args.next() {
@@ -439,6 +692,24 @@ fn parse_args() -> Option<Options> {
             }
             "--ticks" => options.ticks = args.next()?.parse().ok()?,
             "--fps" => options.fps = args.next()?.parse().ok()?,
+            "--hand" => {
+                let state = args.next()?;
+                options.hand = match state.as_str() {
+                    "idle" => Some(AnimState::Idle),
+                    "walk" => Some(AnimState::Walk),
+                    "attack" => Some(AnimState::Attack),
+                    "none" => None,
+                    other => {
+                        eprintln!("unknown hand state: {other}");
+                        return None;
+                    }
+                };
+                if options.hand == Some(AnimState::Attack) {
+                    // Early in the swing, where the arm is at its most swung.
+                    options.hand_time = 0.12;
+                }
+            }
+            "--hand-time" => options.hand_time = args.next()?.parse().ok()?,
             "--no-physics" => options.physics_drives_camera = false,
             "--gpu" => options.gpu = true,
             other => {
