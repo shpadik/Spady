@@ -1,49 +1,29 @@
-//! Bedrock 1.12's first-person arm, copied from Cinnabar 0.2.1.
+//! What moves the arm once it is posed: Bedrock's first-person swing and walk.
 //!
-//! The swing, the bob and the projection are Cinnabar's, and so are the numbers
-//! in them, not tuned here:
+//! The numbers are the game's own first-person animations, not a re-derivation
+//! of them:
 //!
-//! * `render-api/src/legacy_combat.rs` - `BEDROCK_112`, the documented rules;
-//! * `render-model/src/legacy_combat/swing.rs` - [`arm_rotation`], the shoulder's
-//!   swing;
-//! * `render-model/src/legacy_combat.rs` - [`bob_matrix`], the walk bob.
+//! * `animation.player.first_person.empty_hand` is the rest pose, kept in
+//!   [`crate::hand::rig`];
+//! * `animation.player.first_person.attack_rotation` is [`arm_pose`], the swing
+//!   the bare arm plays while the player attacks;
+//! * `animation.player.first_person.walk` is what moves the arm with the walk,
+//!   and Cinnabar 0.2.1's `bob_matrix` is the camera's share of the same walk.
 //!
-//! Cinnabar also carries its own camera-space stack for the bare arm (an anchor,
-//! a grip and a model offset, in its mirrored rig frame). That stack is Cinnabar
-//! re-deriving Bedrock's empty-hand pose; here the pose is the model's own
-//! ([`crate::hand::rig::EMPTY_HAND_ROTATION`]) and the eye is the head pivot, so
-//! taking Cinnabar's stack as well would place the arm twice. What is kept from
-//! it is the part that is frame-independent: the swing's push through the camera
-//! in [`camera_from_model`].
+//! Molang's `math.sin` takes **degrees**, so an angle in the animation is turned
+//! into radians exactly once, in `sin_degrees`. The animations are sampled with
+//! `variable.first_person_item_rotation_factor` at `1.0`, the value Bedrock uses
+//! when the main hand is the one swinging.
 //!
-//! # Space
-//!
-//! [`camera_from_model`] maps the vertices of [`crate::hand::rig`], which are in
-//! Bedrock model units, straight to camera-space blocks: the eye moves to the
-//! camera and the model's `+Z` becomes the camera's `-Z`.
+//! Cinnabar's bare-arm camera stack (`legacy_first_person_arm`) is deliberately
+//! not used: it re-derives Bedrock's empty-hand pose in a rig frame of its own,
+//! so applying it to a rig that already carries that pose would place the arm
+//! twice. Its walk bob and projection are kept, because those are frame-free.
 
 use glam::{Mat4, Vec3};
 use std::f32::consts::PI;
 
-use crate::hand::rig::{EYE, UNIT};
-
-/// How far the swing carries the arm through camera space.
-const ARM_SWING_TRANSLATION: [f32; 3] = [-0.3, 0.4, -0.4];
-
-/// How much the attack turns the body at its peak, in radians.
-const SWING_BODY_RADIANS: f32 = 0.2;
-
-/// How far the strike carries the arm over, in radians.
-const SWING_STRIKE_RADIANS: f32 = 1.2;
-
-/// How strongly the camera's pitch pulls on the strike.
-const SWING_HEAD_GAIN: f32 = 0.75;
-
-/// The pitch the strike ignores.
-const SWING_HEAD_OFFSET: f32 = 0.7;
-
-/// How much of the body's turn reaches the arm's yaw.
-const SWING_MAIN_YAW_GAIN: f32 = 3.0;
+use crate::hand::rig::{Pose, UNIT};
 
 /// Walking phase added per block travelled.
 const WALK_GAIN: f32 = 0.6;
@@ -125,7 +105,7 @@ impl Swing {
 ///
 /// Cinnabar keeps this on the camera: `LegacyCameraEndpoints::advance` adds
 /// `walk_gain` per block walked and follows the horizontal speed with
-/// `bob_follow`. The hand then rides the bob through [`bob_matrix`].
+/// `bob_follow`. The arm rides the bob through [`bob_matrix`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Walk {
     /// Accumulated walking phase, in blocks.
@@ -170,46 +150,59 @@ pub fn bob_matrix(walked: f32, bob: f32) -> Mat4 {
         * Mat4::from_rotation_x(PITCH_RADIANS * (bob * (phase + PITCH_PHASE).cos()).abs())
 }
 
-/// Cinnabar's `legacy_swing_pose`: the shoulder's rotation for `pose`, in
-/// radians and in Bedrock model angles.
+/// `animation.player.first_person.attack_rotation`: what the swing adds to the
+/// arm's rest pose.
 ///
-/// `head_pitch` is the camera's pitch in radians; a downward look drags the
-/// strike with it, which is what makes an attack follow the crosshair.
+/// The animation drives the right arm only. Its `position` is in model units and
+/// its `rotation` in degrees, both relative to the empty-hand pose in
+/// [`crate::hand::rig`], exactly as the animation file writes them.
+///
+/// The strike brings the hand forward and up towards the crosshair over the
+/// first half of the swing and lets it fall back afterwards, which is why the
+/// curves are written in terms of both the progress and its square.
 #[must_use]
-pub fn arm_rotation(pose: HandPose, head_pitch: f32) -> Vec3 {
+pub fn arm_pose(pose: HandPose) -> Pose {
     let pose = pose.sanitised();
-    let head_pitch = if head_pitch.is_finite() {
-        head_pitch
-    } else {
-        0.0
-    };
-    let body_yaw = SWING_BODY_RADIANS * (pose.swing.sqrt() * (PI * 2.0)).sin();
-    let remaining = 1.0 - pose.swing;
-    let squared = remaining * remaining;
-    let eased = (PI - (squared * squared) * PI).sin();
-    let pitch = -SWING_STRIKE_RADIANS * eased
-        + SWING_HEAD_GAIN * (pose.swing * PI).sin() * (head_pitch - SWING_HEAD_OFFSET);
-    Vec3::new(pitch, SWING_MAIN_YAW_GAIN * body_yaw, 0.0)
+    let progress = pose.swing;
+    if progress <= 0.0 {
+        // Bedrock runs this animation only while an attack is in flight, so a
+        // resting arm keeps the empty-hand pose untouched. Its curves are not
+        // zero at `attack_time` 0 - that is the wind-up - which is why the
+        // animation has to be skipped rather than sampled there.
+        return Pose::default();
+    }
+    // Bedrock's animation curves are all sines of an angle in degrees.
+    let arc = 1.0 - progress;
+    let strike = sin_degrees(arc * arc * 280.0);
+    let sweep = sin_degrees(progress * 112.0);
+    Pose {
+        // The clamp is the animation's own, and it only ever bites on the
+        // strike's first few degrees.
+        position: Vec3::new(
+            (-15.5 * sweep).clamp(-7.0, 999.0) * sweep,
+            sin_degrees(arc * arc * 200.0) * 7.5 - progress * 15.0,
+            sin_degrees(progress * 120.0) * 1.75,
+        ),
+        rotation: Vec3::new(-60.0, 40.0, 20.0) * strike * (PI / 180.0),
+    }
 }
 
-/// Camera from [`crate::hand::rig`] vertices: model units in Bedrock model
-/// space, straight to camera-space blocks, before the camera's bob.
+/// Model units in Bedrock model space, straight to camera-space blocks.
 ///
 /// The eye goes to the camera and the model's `+Z` - the way the model faces -
-/// becomes the camera's `-Z`; the arm's own first-person pose then puts the
-/// forearm in the bottom right. Cinnabar's swing translation is added in camera
-/// space, where no frame question is left to get wrong.
+/// becomes the camera's `-Z`. The arm's own pose then puts the forearm in the
+/// bottom right of the frame, and the walk bob is applied by the caller.
 #[must_use]
-pub fn camera_from_model(pose: HandPose) -> Mat4 {
-    let pose = pose.sanitised();
-    let root = pose.swing.sqrt() * PI;
-    let swing = Vec3::new(root.sin(), (root * 2.0).sin(), (pose.swing * PI).sin())
-        * Vec3::from(ARM_SWING_TRANSLATION);
-
-    Mat4::from_translation(swing)
-        * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
-        * Mat4::from_translation(-EYE * UNIT)
+pub fn camera_from_model() -> Mat4 {
+    Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
+        * Mat4::from_translation(-crate::hand::rig::EYE * UNIT)
         * Mat4::from_scale(Vec3::splat(UNIT))
+}
+
+/// Molang's sine: the argument is in degrees.
+#[must_use]
+fn sin_degrees(degrees: f32) -> f32 {
+    degrees.to_radians().sin()
 }
 
 /// Sanitises a progress value into `0..=1`.
@@ -232,50 +225,46 @@ mod tests {
 
     #[test]
     fn the_model_is_placed_by_the_eye_and_faces_the_camera() {
-        let pose = HandPose::default();
-        assert_eq!(pose.swing, 0.0);
         // The model's eye is the camera, a block and a half below the origin.
-        let origin = camera_from_model(pose).transform_point3(Vec3::ZERO);
+        let origin = camera_from_model().transform_point3(Vec3::ZERO);
         assert!(
             (origin - Vec3::new(0.0, -1.5, 0.0)).length() < 1e-5,
             "{origin:?}"
         );
         // The model faces `+Z`, so the camera looks along the model's back:
         // what is in front of the model is behind the camera.
-        let front = camera_from_model(pose).transform_point3(Vec3::new(0.0, 24.0, 4.0));
+        let front = camera_from_model().transform_point3(Vec3::new(0.0, 24.0, 4.0));
         assert!(front.z < -origin.z, "{front:?}");
     }
 
     #[test]
-    fn a_swing_turns_the_shoulder_and_a_rest_pose_does_not() {
-        assert_eq!(arm_rotation(HandPose::default(), 0.0), Vec3::ZERO);
-
-        let forward = arm_rotation(HandPose { swing: 0.5 }, 0.0);
-        // Bedrock's strike is a negative pitch: the arm lifts towards the
-        // crosshair as the swing passes its middle.
-        assert!(forward.x < -0.5, "{forward:?}");
-        // And the swing is mirrored by the body's small yaw turn.
-        assert!(forward.y != 0.0, "{forward:?}");
-
-        // Past the strike the arm comes back down.
-        let end = arm_rotation(HandPose { swing: 1.0 }, 0.0);
-        assert!(end.x.abs() < 1e-5, "{end:?}");
+    fn an_arm_that_is_not_swinging_keeps_its_rest_pose() {
+        // Bedrock only runs `attack_rotation` while an attack is in flight, so a
+        // resting arm is the empty-hand pose and nothing else.
+        assert_eq!(arm_pose(HandPose::default()), Pose::default());
     }
 
     #[test]
-    fn the_swing_moves_the_arm_through_camera_space() {
-        let rest = camera_from_model(HandPose::default());
-        let mid = camera_from_model(HandPose { swing: 0.25 });
-        let moved = mid.transform_point3(Vec3::ZERO) - rest.transform_point3(Vec3::ZERO);
-        // The swing translation is (-0.3, 0.4, -0.4), scaled by the sine waves.
-        assert!(moved.length() > 0.05, "{moved:?}");
-        assert!(moved.length() < 3.0, "{moved:?}");
-        // A finished swing lands back on the rest pose rather than somewhere
-        // near it.
-        let end = camera_from_model(HandPose { swing: 1.0 });
-        assert!(
-            (end.transform_point3(Vec3::ZERO) - rest.transform_point3(Vec3::ZERO)).length() < 1e-5
-        );
+    fn the_strike_winds_up_then_drives_the_arm_down_and_through() {
+        // The animation's curves are sines of the remaining swing, so the arm
+        // starts pulled back, is thrust out around its middle, and follows
+        // through past the bottom of the frame.
+        let start = arm_pose(HandPose { swing: 0.01 });
+        assert!(start.rotation.x > 0.5, "{:?}", start.rotation);
+
+        let middle = arm_pose(HandPose { swing: 0.5 });
+        // The strike is a negative pitch, i.e. the arm drives down and forward
+        // rather than away from the crosshair.
+        assert!(middle.rotation.x < -0.5, "{:?}", middle.rotation);
+        // The yaw comes with it, so the swing turns across the body too.
+        assert!(middle.rotation.y > 0.0, "{:?}", middle.rotation);
+        assert!(middle.position.y < 0.0, "{:?}", middle.position);
+        assert!(middle.position.is_finite(), "{:?}", middle.position);
+
+        // And past the middle it follows through, away from the eye.
+        let end = arm_pose(HandPose { swing: 0.9 });
+        assert!(end.position.y < middle.position.y, "{:?}", end.position);
+        assert!(end.rotation.x.abs() < middle.rotation.x.abs());
     }
 
     #[test]

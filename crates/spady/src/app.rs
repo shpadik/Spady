@@ -388,8 +388,8 @@ impl App {
     }
 
     fn upload_camera_for(&mut self, width: u32, height: u32) {
-        // The hand is in camera space, so it needs its own projection, the swing
-        // and bob of this instant, and the pitch the strike leans with.
+        // The hand is in camera space, so it needs its own projection and the
+        // swing and bob of this instant.
         let view_projection = self.player.view_projection(width, height);
         let projection = hand_projection(width, height);
         let pose = HandPose {
@@ -397,7 +397,7 @@ impl App {
         };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);
-            renderer.set_hand(projection, pose, self.walk.matrix(), self.player.pitch);
+            renderer.set_hand(projection, pose, self.walk.matrix());
         }
     }
 

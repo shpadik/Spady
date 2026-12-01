@@ -65,6 +65,20 @@ pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -10.0, 12.0);
 pub const EMPTY_HAND_ROTATION: Vec3 =
     Vec3::new(95.0 * PI / 180.0, -45.0 * PI / 180.0, 115.0 * PI / 180.0);
 
+/// What an animation adds to a bone: a position in model units and a rotation
+/// in radians, both on top of the bone's rest pose.
+///
+/// Bedrock's first-person animations drive bones this way: `empty_hand` is the
+/// rest pose that puts the arm in view, and the attack adds its own offsets to
+/// it for the length of a swing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    /// Offset from the bone's rest position, in model units.
+    pub position: Vec3,
+    /// Turn about the bone's pivot, in radians, in `[x, y, z]` order.
+    pub rotation: Vec3,
+}
+
 /// A vertex of a Bedrock box after meshing.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -100,18 +114,18 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    /// Transforms every part into camera space for `arm_rotation`.
+    /// Transforms every part into camera space for `pose`.
     ///
     /// `view` is the camera-from-model transform for the frame
-    /// ([`crate::hand::camera_from_model`]); `arm_rotation` is the shoulder's
-    /// swing angle in radians ([`crate::hand::arm_rotation`]). Only the arm
-    /// bone is animated: the sleeve is its child and follows it, and there is
-    /// nothing else in the mesh to move.
+    /// ([`crate::hand::camera_from_model`]); `pose` is what the swing adds to
+    /// the arm's rest pose ([`crate::hand::arm_pose`]). Only the arm bone is
+    /// animated: the sleeve is its child and follows it, and there is nothing
+    /// else in the mesh to move.
     ///
     /// `out` is reused: a frame's worth of arm is under a hundred vertices, and
     /// reallocating them every frame would be the largest cost of drawing the
     /// hand.
-    pub fn pose_into(&self, rig: &Rig, view: Mat4, arm_rotation: Vec3, out: &mut Self) {
+    pub fn pose_into(&self, rig: &Rig, view: Mat4, pose: Pose, out: &mut Self) {
         out.vertices.clear();
         out.vertices.extend_from_slice(&self.vertices);
         out.indices.clear();
@@ -120,7 +134,7 @@ impl Mesh {
         out.parts.extend_from_slice(&self.parts);
 
         for part in &self.parts {
-            let transform = view * rig.bone_transform(part.bone, arm_rotation);
+            let transform = view * rig.bone_transform(part.bone, pose);
             let linear = Mat3::from_mat4(transform);
             // The model's mirrored frame reverses the sense of the faces, so a
             // mirrored solid's outward normal is the negated image of the
@@ -326,22 +340,25 @@ impl Rig {
     /// The transform that takes a point of `bone`'s space to model space.
     ///
     /// The chain from the root multiplies down, so the sleeve follows the
-    /// shoulder. `arm_rotation` is the swing, and it is added to the arm's rest
-    /// pose and to nothing else: Cinnabar's swing angles are the arm's, and the
-    /// sleeve simply inherits them.
+    /// shoulder. `pose` is the swing, and it is added to the arm's rest pose and
+    /// to nothing else: Bedrock's attack drives the arm, and the sleeve simply
+    /// inherits it.
     ///
     /// Bedrock adds a bone's animated angles to its rest angles, moves it by its
     /// animated position, and turns the result about the bone's pivot. The rest
     /// pose here is [`EMPTY_HAND_ROTATION`] and [`EMPTY_HAND_POSITION`], the
     /// bare-arm first-person pose, which is what puts the arm in view at all.
     #[must_use]
-    pub fn bone_transform(&self, bone: usize, arm_rotation: Vec3) -> Mat4 {
+    pub fn bone_transform(&self, bone: usize, pose: Pose) -> Mat4 {
         let parent = self.bones[bone]
             .parent
-            .map(|parent| self.bone_transform(parent, arm_rotation))
+            .map(|parent| self.bone_transform(parent, pose))
             .unwrap_or(Mat4::IDENTITY);
         let (position, angles) = if bone == self.arm {
-            (EMPTY_HAND_POSITION, EMPTY_HAND_ROTATION + arm_rotation)
+            (
+                EMPTY_HAND_POSITION + pose.position,
+                EMPTY_HAND_ROTATION + pose.rotation,
+            )
         } else {
             (Vec3::ZERO, Vec3::ZERO)
         };
@@ -536,7 +553,7 @@ mod tests {
         // The empty-hand pose moves the shoulder by its own offset; without it
         // the arm would hang at the player's side, out of the camera entirely.
         let shoulder = rig
-            .bone_transform(rig.arm, Vec3::ZERO)
+            .bone_transform(rig.arm, Pose::default())
             .transform_point3(pivot);
         assert!(
             (shoulder - (pivot + EMPTY_HAND_POSITION)).length() < 1e-5,
@@ -548,8 +565,11 @@ mod tests {
     fn the_swing_turns_the_arm_about_the_posed_shoulder() {
         let rig = Rig::player();
         let pivot = rig.bones[rig.arm].pivot;
-        let swing = Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_2);
-        let rest = rig.bone_transform(rig.arm, Vec3::ZERO);
+        let swing = Pose {
+            rotation: Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_2),
+            position: Vec3::ZERO,
+        };
+        let rest = rig.bone_transform(rig.arm, Pose::default());
         let turned = rig.bone_transform(rig.arm, swing);
 
         // The shoulder stays where the rest pose put it: a swing turns the arm

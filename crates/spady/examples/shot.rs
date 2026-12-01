@@ -196,22 +196,19 @@ fn run(options: &Options) -> Result<(), String> {
 
     let view_projection = player.view_projection(options.width, options.height);
     let projection = spady::hand::hand_projection(options.width, options.height);
-    let head_pitch = player.pitch;
     let image = if options.gpu {
         let mut renderer = Renderer::new_headless(options.width, options.height, &hand_assets)
             .map_err(|error| format!("could not start the headless renderer: {error}"))?;
         renderer.set_geometry(&vertices, &indices);
         renderer.set_fps(options.fps);
         renderer.set_view(view_projection);
-        renderer.set_hand(projection, pose, motion, head_pitch);
+        renderer.set_hand(projection, pose, motion);
         renderer.render_to_rgba()?
     } else {
         println!("rasterizing {} triangles on the CPU", indices.len() / 3);
         // The arm is posed on the CPU first, exactly as the renderer does, so
         // the preview draws the code path that ships.
-        let posed = options
-            .hand
-            .map(|_| hand_assets.posed(pose, motion, head_pitch));
+        let posed = options.hand.map(|_| hand_assets.posed(pose, motion));
         let hand = posed.as_ref().map(|mesh| HandFrame {
             mesh,
             texture: &hand_assets.texture,

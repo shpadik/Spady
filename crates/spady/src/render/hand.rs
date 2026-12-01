@@ -14,7 +14,7 @@
 
 use std::mem::size_of;
 
-use crate::hand::{arm_rotation, camera, HandAssets, HandPose, HandVertex, Mesh, Rig, TextureData};
+use crate::hand::{arm_pose, camera, HandAssets, HandPose, HandVertex, Mesh, Rig, TextureData};
 use glam::Mat4;
 
 /// The hand projection, rewritten every frame.
@@ -312,15 +312,13 @@ impl HandPass {
     ///
     /// `projection` is [`crate::hand::hand_projection`], not the world camera's
     /// matrix: the hand has its own field of view and near plane. `motion` is
-    /// the walk bob, and `head_pitch` is the camera's pitch in radians, which
-    /// the strike leans with.
+    /// the walk bob.
     pub(crate) fn set(
         &mut self,
         queue: &wgpu::Queue,
         projection: Mat4,
         pose: HandPose,
         motion: Mat4,
-        head_pitch: f32,
     ) {
         queue.write_buffer(
             &self.uniform,
@@ -332,12 +330,8 @@ impl HandPass {
 
         // Pose into camera space, then copy. Only the arm and its sleeve are in
         // the mesh, so no other part of the player enters the frame.
-        self.mesh.pose_into(
-            &self.rig,
-            camera(pose, motion),
-            arm_rotation(pose, head_pitch),
-            &mut self.posed,
-        );
+        self.mesh
+            .pose_into(&self.rig, camera(motion), arm_pose(pose), &mut self.posed);
         if !self.posed.vertices.is_empty() {
             queue.write_buffer(
                 &self.vertex_buffer,

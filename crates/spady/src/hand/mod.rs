@@ -16,13 +16,14 @@
 //!   the model's `+Z` at it, so the arm's pose ([`rig::EMPTY_HAND_ROTATION`]) is
 //!   all that places the forearm in the bottom right;
 //! * [`swing::HandPose`] is the attack progress;
-//! * [`swing::arm_rotation`] lifts the shoulder through the strike;
+//! * [`swing::arm_pose`] is Bedrock's own `attack_rotation` animation, the swing
+//!   the arm plays while the player attacks;
 //! * [`swing::Walk`] adds the walk bob the whole arm rides.
 //!
-//! Nothing here is a tuned screen-space constant: the pose is the model's, the
-//! gains, angles and matrix orders are copied from `render-api` and
-//! `render-model` of the Cinnabar source in `cinnabar-0.2.1`, and the projection
-//! is theirs.
+//! Nothing here is a tuned screen-space constant: the rest pose and the swing are
+//! Bedrock's own first-person animations, and the walk bob and projection are
+//! copied from `render-api` and `render-model` of the Cinnabar source in
+//! `cinnabar-0.2.1`.
 //!
 //! # Units and axes
 //!
@@ -36,8 +37,8 @@ pub mod swing;
 
 use glam::Mat4;
 
-pub use rig::{HandVertex, Mesh, Rig, UNIT};
-pub use swing::{arm_rotation, camera_from_model, HandPose, Swing, Walk};
+pub use rig::{HandVertex, Mesh, Pose, Rig, UNIT};
+pub use swing::{arm_pose, camera_from_model, HandPose, Swing, Walk};
 
 /// The skin the arm's UVs were painted against.
 const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/entity/steve.png");
@@ -151,22 +152,21 @@ impl HandAssets {
     /// `motion` is the camera bob ([`swing::Walk::matrix`]); it is applied
     /// before the placement, exactly as Cinnabar composes `motion * camera`.
     #[must_use]
-    pub fn view(&self, pose: HandPose, motion: Mat4) -> Mat4 {
-        camera(pose, motion)
+    pub fn view(&self, motion: Mat4) -> Mat4 {
+        camera(motion)
     }
 
     /// Writes the arm and sleeve into `out`, in camera space, for this frame.
-    pub fn pose_into(&self, pose: HandPose, motion: Mat4, head_pitch: f32, out: &mut Mesh) {
-        let view = self.view(pose, motion);
-        let rotation = arm_rotation(pose, head_pitch);
-        self.mesh.pose_into(&self.rig, view, rotation, out);
+    pub fn pose_into(&self, pose: HandPose, motion: Mat4, out: &mut Mesh) {
+        let view = self.view(motion);
+        self.mesh.pose_into(&self.rig, view, arm_pose(pose), out);
     }
 
     /// The posed mesh, in camera space, for callers that do not keep a buffer.
     #[must_use]
-    pub fn posed(&self, pose: HandPose, motion: Mat4, head_pitch: f32) -> Mesh {
+    pub fn posed(&self, pose: HandPose, motion: Mat4) -> Mesh {
         let mut mesh = Mesh::default();
-        self.pose_into(pose, motion, head_pitch, &mut mesh);
+        self.pose_into(pose, motion, &mut mesh);
         mesh
     }
 }
@@ -177,10 +177,10 @@ impl Default for HandAssets {
     }
 }
 
-/// The camera-from-model transform for `pose`, under `motion`.
+/// The camera-from-model transform under `motion`, the walk bob.
 #[must_use]
-pub fn camera(pose: HandPose, motion: Mat4) -> Mat4 {
-    motion * camera_from_model(pose)
+pub fn camera(motion: Mat4) -> Mat4 {
+    motion * camera_from_model()
 }
 
 /// The projection the hand is drawn with, for a `width` x `height` viewport.
@@ -203,7 +203,7 @@ mod tests {
 
     /// The arm at rest, in camera space.
     fn rest(assets: &HandAssets) -> Mesh {
-        assets.posed(HandPose::default(), Mat4::IDENTITY, 0.0)
+        assets.posed(HandPose::default(), Mat4::IDENTITY)
     }
 
     #[test]
@@ -292,30 +292,31 @@ mod tests {
     fn the_strike_carries_the_arm_in_towards_the_crosshair() {
         let assets = HandAssets::embedded();
         let at_rest = centre(&rest(&assets));
-        let strike = centre(&assets.posed(HandPose { swing: 0.5 }, Mat4::IDENTITY, 0.0));
+        let strike = centre(&assets.posed(HandPose { swing: 0.5 }, Mat4::IDENTITY));
         // The arm sweeps in towards the middle of the screen, where the
         // crosshair is, rather than out towards the corner.
         assert!(
             strike.x.abs() < at_rest.x.abs(),
             "{at_rest:?} -> {strike:?}"
         );
-        // The camera looks along `-Z`, so a smaller `z` is further from the eye:
-        // the strike carries the arm away from the player as well as across.
-        assert!(
-            strike.z < at_rest.z,
-            "the strike went backwards: {at_rest:?} -> {strike:?}"
-        );
+        // And every corner stays in front of the camera through the strike: a
+        // swing that crossed the near plane would smear the arm across the
+        // frame.
+        let mesh = assets.posed(HandPose { swing: 0.5 }, Mat4::IDENTITY);
+        for vertex in &mesh.vertices {
+            assert!(vertex.position[2] < 0.0, "{:?}", vertex.position);
+        }
     }
 
     #[test]
     fn walking_moves_the_arm_with_the_camera() {
         let assets = HandAssets::embedded();
-        let still = assets.posed(HandPose::default(), Mat4::IDENTITY, 0.0);
+        let still = assets.posed(HandPose::default(), Mat4::IDENTITY);
         let mut walk = Walk::default();
         for _ in 0..20 {
             walk.tick(Vec3::new(0.0, 0.0, -0.2), true);
         }
-        let bobbing = assets.posed(HandPose::default(), walk.matrix(), 0.0);
+        let bobbing = assets.posed(HandPose::default(), walk.matrix());
         let moved =
             Vec3::from(bobbing.vertices[0].position) - Vec3::from(still.vertices[0].position);
         assert!(moved.length() > 1e-3, "the bob did not move the arm");
