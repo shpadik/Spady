@@ -31,11 +31,12 @@
 //!
 //! # The first-person hand
 //!
-//! The arm from [`crate::hand`] is animated here rather than in the renderer,
-//! because the state depends on input: moving selects the walk clip, and a tap
-//! on the look half of the screen swings it. [`Animator::update`] runs once per
-//! frame with the real frame time, so the swing finishes in wall-clock time even
-//! when the physics is stepping at 20 TPS.
+//! The arm from [`crate::hand`] is posed here rather than in the renderer,
+//! because the state depends on input: a tap on the look half of the screen
+//! starts a swing, and walking feeds the camera bob. [`Swing::advance`] runs
+//! once per frame with the real frame time, so a swing finishes in wall-clock
+//! time even when the physics is stepping at 20 TPS; [`Walk::tick`] runs with
+//! the movement ticks.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -52,7 +53,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::hand::{hand_projection, Animator, HandAssets};
+use crate::hand::{hand_projection, HandAssets, HandPose, Swing, Walk};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
 use crate::render::{Renderer, WorldBounds};
@@ -174,10 +175,12 @@ pub(crate) struct App {
     move_touch: Option<MoveTouch>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    /// The arm's model, skin and animation clips.
+    /// The arm's rig and skin.
     hand: HandAssets,
-    /// Which hand clip is playing, and how far into it.
-    animator: Animator,
+    /// How far through an attack swing the arm is.
+    swing: Swing,
+    /// Walking phase and bob amplitude, stepped with the movement ticks.
+    walk: Walk,
     /// Leftover time that has not yet become a whole tick.
     accumulator: f32,
     /// A jump press that has not been consumed by a tick yet.
@@ -210,7 +213,8 @@ impl App {
             // Compiled into the binary and decoded before the window exists, so
             // the first frame already has the hand.
             hand: HandAssets::embedded(),
-            animator: Animator::new(),
+            swing: Swing::default(),
+            walk: Walk::default(),
             accumulator: 0.0,
             jump_requested: false,
             attack_requested: false,
@@ -342,14 +346,12 @@ impl App {
         let input = Vec2::new(strafe, forward);
         let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
 
-        // The hand runs on wall-clock time rather than on ticks: a swing should
-        // look the same at 30 FPS and at 240, and it is not part of the
-        // simulation.
+        // The swing runs on wall-clock time rather than on ticks: it should look
+        // the same at 30 FPS and at 240, and it is not part of the simulation.
         if std::mem::take(&mut self.attack_requested) {
-            self.animator.trigger_attack();
+            self.swing.trigger();
         }
-        self.animator
-            .update(dt, input.length() > 0.01, &self.hand.clips);
+        self.swing.advance(dt);
 
         let mut ticks = 0;
         while self.accumulator >= TICK_SECONDS && ticks < MAX_TICKS_PER_FRAME {
@@ -360,6 +362,9 @@ impl App {
             let jump = std::mem::take(&mut self.jump_requested);
             self.body
                 .tick(&self.player, input, jump, sprinting, &self.collision);
+            // The arm rides the camera's walk bob, which follows the movement
+            // the tick just resolved.
+            self.walk.tick(self.body.velocity, self.body.on_ground);
             ticks += 1;
         }
 
@@ -383,14 +388,17 @@ impl App {
     }
 
     fn upload_camera_for(&mut self, width: u32, height: u32) {
-        // The hand is in camera space, so it needs its own projection and the
-        // pose sampled for this instant.
+        // The hand is in camera space, so it needs its own projection, the swing
+        // and bob of this instant, and the pitch the strike leans with.
         let view_projection = self.player.view_projection(width, height);
         let projection = hand_projection(width, height);
-        let pose = self.animator.pose(&self.hand.clips);
+        let pose = HandPose {
+            swing: self.swing.progress(),
+            equip: 1.0,
+        };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);
-            renderer.set_hand(projection, &pose);
+            renderer.set_hand(projection, pose, self.walk.matrix(), self.player.pitch);
         }
     }
 

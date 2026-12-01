@@ -25,15 +25,15 @@
 //!   --ticks N        step the physics N times before drawing, default 0
 //!   --fps F          number the HUD shows, default 240
 //!   --hand STATE     idle (default), walk, attack, or none
-//!   --hand-time S    seconds into the hand clip, default 0.6
+//!   --hand-time S    seconds of swinging or walking, default 0.6
 //!   --no-physics     leave the body at the camera position
 //!   --gpu            draw with wgpu instead of the CPU rasterizer
 //! ```
 //!
-//! The hand comes from the same compiled-in model, skin and animation the game
-//! uses, through [`spady::hand::HandAssets`], and is drawn here with the same
-//! transform, projection and texture sampling, so a frame shows the arm the
-//! phone would show.
+//! The hand comes from the same rig and skin the game uses, through
+//! [`spady::hand::HandAssets`], is posed by the same Bedrock 1.12 rules, and is
+//! drawn here with the same projection and texture sampling, so a frame shows
+//! the arm the phone would show.
 //!
 //! The output is raw RGBA, one row after another, top row first; convert it
 //! with `scripts/rgba-to-png.py`.
@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use spady::hand::{AnimState, Animator, HandAssets, Mesh, Pose, TextureData};
+use spady::hand::{swing::SWING_SECONDS, HandAssets, HandPose, Mesh, TextureData, Walk};
 use spady::physics::{Body, Collision};
 use spady::player::{Player, EYE_HEIGHT};
 use spady::render::{Renderer, RgbaImage, WorldBounds};
@@ -64,10 +64,44 @@ struct Options {
     fps: f32,
     physics_drives_camera: bool,
     gpu: bool,
-    /// Which hand clip to draw, or `None` for a frame without the arm.
-    hand: Option<AnimState>,
-    /// Seconds into that clip.
+    /// Which hand state to draw, or `None` for a frame without the arm.
+    hand: Option<HandState>,
+    /// Seconds into the swing or the walk.
     hand_time: f32,
+}
+
+/// Which pose the preview gives the arm.
+#[derive(Clone, Copy, PartialEq)]
+enum HandState {
+    /// The arm at rest, the anchor Bedrock uses.
+    Idle,
+    /// The same arm under the walk bob.
+    Walk,
+    /// Part way through an attack swing.
+    Attack,
+}
+
+/// The arm's pose and the bob it rides, for a preview frame.
+fn hand_state(hand: Option<HandState>, time: f32) -> (HandPose, Mat4) {
+    match hand {
+        None | Some(HandState::Idle) => (HandPose::default(), Mat4::IDENTITY),
+        Some(HandState::Walk) => {
+            // `time` seconds of walking, at the speed a walk settles to.
+            let mut walk = Walk::default();
+            let ticks = (time / spady::physics::TICK_SECONDS).round().max(1.0) as u32;
+            for _ in 0..ticks {
+                walk.tick(Vec3::new(0.0, 0.0, -0.2), true);
+            }
+            (HandPose::default(), walk.matrix())
+        }
+        Some(HandState::Attack) => (
+            HandPose {
+                swing: (time / SWING_SECONDS).clamp(0.0, 1.0),
+                equip: 1.0,
+            },
+            Mat4::IDENTITY,
+        ),
+    }
 }
 
 /// Where the camera begins.
@@ -138,7 +172,7 @@ fn run(options: &Options) -> Result<(), String> {
     report_box(&body, &world.collision);
 
     let hand_assets = HandAssets::embedded();
-    let arm = &hand_assets.model.bones[hand_assets.arm];
+    let arm = &hand_assets.rig.bones[hand_assets.rig.arm];
     println!(
         "hand: bone {} pivot {:?}, {} boxes, UV {:?}, skin {}x{}",
         arm.name,
@@ -149,45 +183,37 @@ fn run(options: &Options) -> Result<(), String> {
         hand_assets.texture.height
     );
     println!(
-        "hand: model texture {}x{}, eye {:?}, {} vertices in the arm's subtree",
-        hand_assets.model.texture_width,
-        hand_assets.model.texture_height,
-        hand_assets.eye(),
-        hand_assets.mesh.vertices.len()
+        "hand: {} vertices, {} triangles",
+        hand_assets.mesh.vertices.len(),
+        hand_assets.mesh.indices.len() / 3
     );
-    let pose = match options.hand {
-        Some(state) => {
-            let mut animator = Animator::new();
-            animator.play(state, options.hand_time);
-            let pose = animator.pose(&hand_assets.clips);
-            println!(
-                "hand {} at {:.2}s: rotation {:?} position {:?} scale {:?}",
-                state.name(),
-                options.hand_time,
-                pose.rotation,
-                pose.position,
-                pose.scale
-            );
-            pose
-        }
-        None => Pose::default(),
-    };
+    let (pose, motion) = hand_state(options.hand, options.hand_time);
+    println!(
+        "hand at {:.2}s: swing {:.2}, equip {:.2}, bob {:?}",
+        options.hand_time,
+        pose.swing,
+        pose.equip,
+        motion.transform_point3(Vec3::ZERO)
+    );
 
     let view_projection = player.view_projection(options.width, options.height);
     let projection = spady::hand::hand_projection(options.width, options.height);
+    let head_pitch = player.pitch;
     let image = if options.gpu {
         let mut renderer = Renderer::new_headless(options.width, options.height, &hand_assets)
             .map_err(|error| format!("could not start the headless renderer: {error}"))?;
         renderer.set_geometry(&vertices, &indices);
         renderer.set_fps(options.fps);
         renderer.set_view(view_projection);
-        renderer.set_hand(projection, &pose);
+        renderer.set_hand(projection, pose, motion, head_pitch);
         renderer.render_to_rgba()?
     } else {
         println!("rasterizing {} triangles on the CPU", indices.len() / 3);
         // The arm is posed on the CPU first, exactly as the renderer does, so
         // the preview draws the code path that ships.
-        let posed = options.hand.map(|_| hand_assets.posed(&pose));
+        let posed = options
+            .hand
+            .map(|_| hand_assets.posed(pose, motion, head_pitch));
         let hand = posed.as_ref().map(|mesh| HandFrame {
             mesh,
             texture: &hand_assets.texture,
@@ -667,7 +693,7 @@ fn parse_args() -> Option<Options> {
         fps: 240.0,
         physics_drives_camera: true,
         gpu: false,
-        hand: Some(AnimState::Idle),
+        hand: Some(HandState::Idle),
         hand_time: 0.6,
     };
 
@@ -695,17 +721,17 @@ fn parse_args() -> Option<Options> {
             "--hand" => {
                 let state = args.next()?;
                 options.hand = match state.as_str() {
-                    "idle" => Some(AnimState::Idle),
-                    "walk" => Some(AnimState::Walk),
-                    "attack" => Some(AnimState::Attack),
+                    "idle" => Some(HandState::Idle),
+                    "walk" => Some(HandState::Walk),
+                    "attack" => Some(HandState::Attack),
                     "none" => None,
                     other => {
                         eprintln!("unknown hand state: {other}");
                         return None;
                     }
                 };
-                if options.hand == Some(AnimState::Attack) {
-                    // Early in the swing, where the arm is at its most swung.
+                if options.hand == Some(HandState::Attack) {
+                    // Part way into the swing, where the arm is at its most swung.
                     options.hand_time = 0.12;
                 }
             }

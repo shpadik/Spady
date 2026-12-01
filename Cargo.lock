@@ -2052,8 +2052,6 @@ dependencies = [
  "jni",
  "log",
  "pollster",
- "serde",
- "serde_json",
  "spady-world",
  "wgpu",
  "winit",

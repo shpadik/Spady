@@ -6,15 +6,15 @@
 //! against would disappear into the blockwork. Depth testing stays on, so the
 //! arm's own faces still sort against each other.
 //!
-//! The vertices arrive already posed. [`crate::hand::HandAssets::pose_into`] runs
-//! the bone transforms on the CPU - there are only a few dozen vertices - and
-//! this module just uploads them. Nothing here knows what an arm is: the shader
-//! sees camera-space positions and the hand projection, so the geometry, the
-//! skin's UVs and the animation stay entirely in the loaded files.
+//! The vertices arrive already posed. [`Mesh::pose_into`] runs the shoulder's
+//! swing and the camera placement on the CPU - there are only forty-eight
+//! vertices - and this module just uploads them. Nothing here knows what an arm
+//! is: the shader sees camera-space positions and the hand projection, and the
+//! boxes, the skin's UVs and the Bedrock rules stay in [`crate::hand`].
 
 use std::mem::size_of;
 
-use crate::hand::{HandAssets, HandVertex, Mesh, Pose, TextureData};
+use crate::hand::{arm_rotation, camera, HandAssets, HandPose, HandVertex, Mesh, Rig, TextureData};
 use glam::Mat4;
 
 /// The hand projection, rewritten every frame.
@@ -123,14 +123,10 @@ pub(crate) struct HandPass {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    /// The skeleton, kept so a frame's pose can be evaluated here.
-    model: crate::hand::Model,
+    /// The arm and sleeve, kept so a frame's pose can be evaluated here.
+    rig: Rig,
     /// The arm's rest mesh, in model space.
     mesh: Mesh,
-    /// Model space to camera space: the eye, the mirror and the framing.
-    view: Mat4,
-    /// The bone the animation clips drive, when the files name one.
-    animated: Option<usize>,
     /// Scratch for the posed vertices, reused so a frame does not allocate.
     posed: Mesh,
 }
@@ -306,10 +302,8 @@ impl HandPass {
             vertex_buffer,
             index_buffer,
             index_count: assets.mesh.indices.len() as u32,
-            model: assets.model.clone(),
+            rig: assets.rig.clone(),
             mesh: assets.mesh.clone(),
-            view: assets.view(),
-            animated: assets.model.bone(&assets.clips.bone),
             posed: Mesh::default(),
         }
     }
@@ -317,8 +311,17 @@ impl HandPass {
     /// Poses the arm for this frame and uploads the result.
     ///
     /// `projection` is [`crate::hand::hand_projection`], not the world camera's
-    /// matrix: the hand has its own field of view and near plane.
-    pub(crate) fn set(&mut self, queue: &wgpu::Queue, projection: Mat4, pose: &Pose) {
+    /// matrix: the hand has its own field of view and near plane. `motion` is
+    /// the walk bob, and `head_pitch` is the camera's pitch in radians, which
+    /// the strike leans with.
+    pub(crate) fn set(
+        &mut self,
+        queue: &wgpu::Queue,
+        projection: Mat4,
+        pose: HandPose,
+        motion: Mat4,
+        head_pitch: f32,
+    ) {
         queue.write_buffer(
             &self.uniform,
             0,
@@ -327,10 +330,14 @@ impl HandPass {
             }),
         );
 
-        // Pose into camera space, then copy. The mesh is the arm's subtree only,
-        // so the head and body never enter the frame.
-        self.mesh
-            .pose_into(&self.model, self.view, pose, self.animated, &mut self.posed);
+        // Pose into camera space, then copy. Only the arm and its sleeve are in
+        // the mesh, so no other part of the player enters the frame.
+        self.mesh.pose_into(
+            &self.rig,
+            camera(pose, motion),
+            arm_rotation(pose, head_pitch),
+            &mut self.posed,
+        );
         if !self.posed.vertices.is_empty() {
             queue.write_buffer(
                 &self.vertex_buffer,

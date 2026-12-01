@@ -43,7 +43,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use self::hand::HandPass;
-use crate::hand::{HandAssets, Pose};
+use crate::hand::{HandAssets, HandPose};
 use hud::Hud;
 
 use glam::{Mat4, Vec3};
@@ -502,9 +502,11 @@ impl Renderer {
     ///
     /// `projection` is [`crate::hand::hand_projection`], not the world camera's
     /// matrix: the hand is already in camera space and has its own field of view
-    /// and near plane.
-    pub fn set_hand(&mut self, projection: Mat4, pose: &Pose) {
-        self.hand.set(&self.queue, projection, pose);
+    /// and near plane. `motion` is the walk bob and `head_pitch` is the camera's
+    /// pitch in radians, which the strike leans with.
+    pub fn set_hand(&mut self, projection: Mat4, pose: HandPose, motion: Mat4, head_pitch: f32) {
+        self.hand
+            .set(&self.queue, projection, pose, motion, head_pitch);
     }
 
     /// Uploads the view-projection matrix for the frame about to be drawn.
