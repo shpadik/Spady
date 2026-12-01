@@ -97,7 +97,6 @@ fn hand_state(hand: Option<HandState>, time: f32) -> (HandPose, Mat4) {
         Some(HandState::Attack) => (
             HandPose {
                 swing: (time / SWING_SECONDS).clamp(0.0, 1.0),
-                equip: 1.0,
             },
             Mat4::IDENTITY,
         ),
@@ -189,10 +188,9 @@ fn run(options: &Options) -> Result<(), String> {
     );
     let (pose, motion) = hand_state(options.hand, options.hand_time);
     println!(
-        "hand at {:.2}s: swing {:.2}, equip {:.2}, bob {:?}",
+        "hand at {:.2}s: swing {:.2}, bob {:?}",
         options.hand_time,
         pose.swing,
-        pose.equip,
         motion.transform_point3(Vec3::ZERO)
     );
 

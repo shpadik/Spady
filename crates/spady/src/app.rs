@@ -394,7 +394,6 @@ impl App {
         let projection = hand_projection(width, height);
         let pose = HandPose {
             swing: self.swing.progress(),
-            equip: 1.0,
         };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);

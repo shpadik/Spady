@@ -9,17 +9,20 @@
 //!
 //! # How it moves
 //!
-//! Cinnabar's Bedrock 1.12 rules do the work:
+//! The arm sits where Bedrock's own first-person pose puts it, and Cinnabar's
+//! Bedrock 1.12 rules move it:
 //!
-//! * [`swing::HandPose`] is the attack progress and the equip height;
-//! * [`swing::camera_from_model`] places the arm at the anchor
-//!   `(0.64, -1.2, -0.72)` in camera space and turns it through the grip;
+//! * [`swing::camera_from_model`] moves the model's eye to the camera and faces
+//!   the model's `+Z` at it, so the arm's pose ([`rig::EMPTY_HAND_ROTATION`]) is
+//!   all that places the forearm in the bottom right;
+//! * [`swing::HandPose`] is the attack progress;
 //! * [`swing::arm_rotation`] lifts the shoulder through the strike;
 //! * [`swing::Walk`] adds the walk bob the whole arm rides.
 //!
-//! Nothing here is a tuned screen-space constant: the anchors, gains, angles
-//! and matrix orders are copied from `render-api` and `render-model` of the
-//! Cinnabar source in `cinnabar-0.2.1`.
+//! Nothing here is a tuned screen-space constant: the pose is the model's, the
+//! gains, angles and matrix orders are copied from `render-api` and
+//! `render-model` of the Cinnabar source in `cinnabar-0.2.1`, and the projection
+//! is theirs.
 //!
 //! # Units and axes
 //!
@@ -263,15 +266,17 @@ mod tests {
             min_y = min_y.min(ndc.y);
             max_y = max_y.max(ndc.y);
         }
-        // NDC `+x` is right and `+y` is up, so a right arm held out in front
-        // sits in the right half of the frame, below the horizon.
-        assert!(min_x > -0.2, "the right arm must be on the right: {min_x}");
-        assert!(max_y < 0.2, "the arm is above the eye line: {max_y}");
+        // NDC `+x` is right and `+y` is up. The forearm enters the frame at the
+        // bottom right and leaves it again: the hand end is in frame, well
+        // right of centre and below the horizon, while the shoulder end runs
+        // off the bottom edge. That is where Bedrock's empty-hand pose puts it.
+        assert!(min_x > 0.2, "the right arm must be on the right: {min_x}");
         assert!(
-            max_y - min_y > 0.3,
-            "the arm is only {} of the screen tall",
-            max_y - min_y
+            max_x > 0.9,
+            "the arm does not reach the right edge: {max_x}"
         );
+        assert!(max_y < 0.0, "the arm is above the eye line: {max_y}");
+        assert!(min_y < -1.0, "the arm does not run off the bottom: {min_y}");
     }
 
     /// The arm's centre of mass in camera space.
@@ -284,27 +289,21 @@ mod tests {
     }
 
     #[test]
-    fn the_strike_carries_the_arm_forward_towards_the_crosshair() {
+    fn the_strike_carries_the_arm_in_towards_the_crosshair() {
         let assets = HandAssets::embedded();
         let at_rest = centre(&rest(&assets));
-        let strike = centre(&assets.posed(
-            HandPose {
-                swing: 0.5,
-                ..HandPose::default()
-            },
-            Mat4::IDENTITY,
-            0.0,
-        ));
-        // The camera looks along `-Z`, so a smaller `z` is further from the eye.
-        assert!(
-            strike.z < at_rest.z,
-            "the strike went backwards: {at_rest:?} -> {strike:?}"
-        );
-        // And it swings in towards the middle of the screen, where the crosshair
-        // is, rather than out towards the corner.
+        let strike = centre(&assets.posed(HandPose { swing: 0.5 }, Mat4::IDENTITY, 0.0));
+        // The arm sweeps in towards the middle of the screen, where the
+        // crosshair is, rather than out towards the corner.
         assert!(
             strike.x.abs() < at_rest.x.abs(),
             "{at_rest:?} -> {strike:?}"
+        );
+        // The camera looks along `-Z`, so a smaller `z` is further from the eye:
+        // the strike carries the arm away from the player as well as across.
+        assert!(
+            strike.z < at_rest.z,
+            "the strike went backwards: {at_rest:?} -> {strike:?}"
         );
     }
 

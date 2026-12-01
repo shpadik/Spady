@@ -38,6 +38,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
+use std::f32::consts::PI;
 
 /// One Bedrock model unit, in blocks: sixteen units make a block.
 pub const UNIT: f32 = 1.0 / 16.0;
@@ -46,6 +47,23 @@ pub const UNIT: f32 = 1.0 / 16.0;
 pub const TEXTURE_WIDTH: f32 = 64.0;
 /// The skin the arm's UVs point into, in pixels.
 pub const TEXTURE_HEIGHT: f32 = 64.0;
+
+/// Where the model's eye sits, in model units: the head bone's pivot. Bedrock
+/// puts the first-person camera there, and it is what places the whole model in
+/// front of the eye.
+pub const EYE: Vec3 = Vec3::new(0.0, 24.0, 0.0);
+
+/// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as a
+/// bone offset in model units.
+pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -10.0, 12.0);
+
+/// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as
+/// bone angles in radians and in the file's own `Z-Y-X` order.
+///
+/// Position and angles together are what lift the arm out of the player's side
+/// and into the bottom right of the frame; nothing else places it.
+pub const EMPTY_HAND_ROTATION: Vec3 =
+    Vec3::new(95.0 * PI / 180.0, -45.0 * PI / 180.0, 115.0 * PI / 180.0);
 
 /// A vertex of a Bedrock box after meshing.
 #[repr(C)]
@@ -308,25 +326,30 @@ impl Rig {
     /// The transform that takes a point of `bone`'s space to model space.
     ///
     /// The chain from the root multiplies down, so the sleeve follows the
-    /// shoulder. `arm_rotation` is applied to the arm and to nothing else:
-    /// Cinnabar's swing angles are the arm's, and the sleeve simply inherits
-    /// them.
+    /// shoulder. `arm_rotation` is the swing, and it is added to the arm's rest
+    /// pose and to nothing else: Cinnabar's swing angles are the arm's, and the
+    /// sleeve simply inherits them.
+    ///
+    /// Bedrock adds a bone's animated angles to its rest angles, moves it by its
+    /// animated position, and turns the result about the bone's pivot. The rest
+    /// pose here is [`EMPTY_HAND_ROTATION`] and [`EMPTY_HAND_POSITION`], the
+    /// bare-arm first-person pose, which is what puts the arm in view at all.
     #[must_use]
     pub fn bone_transform(&self, bone: usize, arm_rotation: Vec3) -> Mat4 {
         let parent = self.bones[bone]
             .parent
             .map(|parent| self.bone_transform(parent, arm_rotation))
             .unwrap_or(Mat4::IDENTITY);
-        // Cinnabar applies the swing in the rig's mirrored frame, and the mesh
-        // here is in Bedrock's model space: mirroring the angles back across
-        // that frame flips `x` and `y` and leaves `z` alone.
-        let angles = if bone == self.arm {
-            Vec3::new(-arm_rotation.x, -arm_rotation.y, arm_rotation.z)
+        let (position, angles) = if bone == self.arm {
+            (EMPTY_HAND_POSITION, EMPTY_HAND_ROTATION + arm_rotation)
         } else {
-            Vec3::ZERO
+            (Vec3::ZERO, Vec3::ZERO)
         };
         let pivot = self.bones[bone].pivot;
-        parent * Mat4::from_translation(pivot) * rotation(angles) * Mat4::from_translation(-pivot)
+        parent
+            * Mat4::from_translation(pivot + position)
+            * rotation(angles)
+            * Mat4::from_translation(-pivot)
     }
 
     /// Meshes the arm and every bone below it.
@@ -507,28 +530,43 @@ mod tests {
     }
 
     #[test]
-    fn the_shoulder_turns_its_child_and_not_the_other_way_round() {
+    fn the_rest_pose_lifts_the_arm_out_of_the_players_side() {
         let rig = Rig::player();
         let pivot = rig.bones[rig.arm].pivot;
-        let rotation = Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_2);
-        // The file's `z` runs the other way once drawn, because the model is
-        // mirrored: a positive angle takes `-Y` (the hand end) to `-X`.
-        let hand = rig
-            .bone_transform(rig.arm, rotation)
-            .transform_point3(pivot + Vec3::NEG_Y * 10.0);
-        assert!(
-            (hand - (pivot + Vec3::NEG_X * 10.0)).length() < 1e-5,
-            "{hand:?}"
-        );
-        // The pivot itself never moves.
+        // The empty-hand pose moves the shoulder by its own offset; without it
+        // the arm would hang at the player's side, out of the camera entirely.
         let shoulder = rig
-            .bone_transform(rig.arm, rotation)
+            .bone_transform(rig.arm, Vec3::ZERO)
             .transform_point3(pivot);
-        assert!((shoulder - pivot).length() < 1e-5, "{shoulder:?}");
-        // And the sleeve, which has no rotation of its own, turns with it.
-        let sleeve = rig
-            .bone_transform(rig.sleeve, rotation)
-            .transform_point3(pivot + Vec3::NEG_Y * 10.0);
-        assert!((sleeve - hand).length() < 1e-5, "{sleeve:?} {hand:?}");
+        assert!(
+            (shoulder - (pivot + EMPTY_HAND_POSITION)).length() < 1e-5,
+            "{shoulder:?}"
+        );
+    }
+
+    #[test]
+    fn the_swing_turns_the_arm_about_the_posed_shoulder() {
+        let rig = Rig::player();
+        let pivot = rig.bones[rig.arm].pivot;
+        let swing = Vec3::new(0.0, 0.0, std::f32::consts::FRAC_PI_2);
+        let rest = rig.bone_transform(rig.arm, Vec3::ZERO);
+        let turned = rig.bone_transform(rig.arm, swing);
+
+        // The shoulder stays where the rest pose put it: a swing turns the arm
+        // about itself and does not drag it across the screen.
+        let shoulder = turned.transform_point3(pivot);
+        assert!(
+            (shoulder - (pivot + EMPTY_HAND_POSITION)).length() < 1e-5,
+            "{shoulder:?}"
+        );
+
+        // The hand end moves, and the sleeve, which has no rotation of its own,
+        // turns with it.
+        let hand = pivot + Vec3::NEG_Y * 10.0;
+        let before = rest.transform_point3(hand);
+        let after = turned.transform_point3(hand);
+        assert!((after - before).length() > 1.0, "{before:?} {after:?}");
+        let sleeve = rig.bone_transform(rig.sleeve, swing).transform_point3(hand);
+        assert!((sleeve - after).length() < 1e-5, "{sleeve:?} {after:?}");
     }
 }
