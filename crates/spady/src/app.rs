@@ -57,7 +57,8 @@ use crate::hand::{hand_projection, HandAssets, HandPose, Swing, Walk};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
 use crate::render::{Renderer, WorldBounds};
-use crate::LoadedWorld;
+use crate::streaming::Streamer;
+use crate::StreamingWorld;
 
 /// Longest frame the tick accumulator will honour, in seconds.
 ///
@@ -117,12 +118,6 @@ pub fn flatten(mesh: &mut WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// Flattened geometry that arrived before a renderer existed to take it.
-struct PendingGeometry {
-    vertices: Vec<MeshVertex>,
-    indices: Vec<u32>,
-}
-
 /// A touch that is dragging the camera around.
 ///
 /// It is also a jump button: a press that ends quickly without travelling far
@@ -163,8 +158,9 @@ struct KeyState {
 /// Geometry and the window-side state that draws it.
 pub(crate) struct App {
     /// The world being loaded, until the loader sends its single message.
-    world: Option<Receiver<Result<LoadedWorld, String>>>,
-    pending: Option<PendingGeometry>,
+    world: Option<Receiver<Result<StreamingWorld, String>>>,
+    streamer: Option<Streamer>,
+    spawn_pending: Option<Vec3>,
     player: Player,
     /// The simulated box the camera rides on.
     body: Body,
@@ -196,15 +192,16 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(world: Receiver<Result<LoadedWorld, String>>) -> Self {
+    pub(crate) fn new(world: Receiver<Result<StreamingWorld, String>>) -> Self {
         let body = Body::new(PLACEHOLDER_POSITION);
         let eye = body.eye_position();
         Self {
             world: Some(world),
-            pending: None,
+            streamer: None,
+            spawn_pending: None,
             player: Player::new(eye),
             body,
-            collision: Collision::default(),
+            collision: Collision::streaming(),
             keys: KeyState::default(),
             look_touch: None,
             move_touch: None,
@@ -231,7 +228,7 @@ impl App {
     /// Android has no way to show the user an error yet.
     fn poll_world(&mut self) {
         enum Polled {
-            World(Box<LoadedWorld>),
+            World(Box<StreamingWorld>),
             Failed(String),
             Loading,
             Closed,
@@ -266,42 +263,74 @@ impl App {
         }
     }
 
-    /// Uploads an arrived world and puts the player on top of it.
-    fn adopt_world(&mut self, mut world: LoadedWorld) {
-        let start = Instant::now();
-        let (vertices, indices) = flatten(&mut world.mesh);
-        log::info!(
-            "Flattened {} chunks into {} vertices and {} indices in {} ms",
-            world.mesh.chunks.len(),
-            vertices.len(),
-            indices.len(),
-            start.elapsed().as_millis()
-        );
-
-        let bounds = WorldBounds::of(&vertices);
-        self.collision = world.collision;
-        // Snap to the first ground in the centre column, so the player lands on
-        // the world instead of inside it.
-        let feet = spawn_point(&self.collision, bounds);
+    /// Adopts the opened database and positions the camera before any geometry
+    /// arrives. Ground snapping happens once, using only the spawn column.
+    fn adopt_world(&mut self, world: StreamingWorld) {
+        let feet = Vec3::from_array(world.spawn);
         self.body = Body::new(feet);
-        self.accumulator = 0.0;
         self.player.position = self.body.eye_position();
-        // Both interpolation endpoints start at the spawn, so the first frame
-        // after loading does not blend in from the placeholder position.
         self.previous_position = self.player.position;
-        log::info!(
-            "Spawned the player at {:?} (feet {:?}, world bounds {:?}..{:?})",
-            self.player.position,
-            self.body.feet,
-            bounds.min,
-            bounds.max
-        );
+        self.spawn_pending = Some(feet);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.measure_stream_start(world.streamer.started);
+        }
+        self.streamer = Some(world.streamer);
+    }
 
-        match &mut self.renderer {
-            Some(renderer) => renderer.set_geometry(&vertices, &indices),
-            // The window is not up yet; `resumed` uploads it as it creates the
-            // renderer.
-            None => self.pending = Some(PendingGeometry { vertices, indices }),
+    /// Uploads at most sixteen columns and spends at most two milliseconds starting
+    /// uploads per frame. One unusually complex column can exceed this soft
+    /// budget; columns are the indivisible residency/collision unit.
+    fn poll_columns(&mut self) {
+        let Some(streamer) = &mut self.streamer else {
+            return;
+        };
+        let center = (
+            (self.body.feet.x.floor() as i32).div_euclid(16),
+            (self.body.feet.z.floor() as i32).div_euclid(16),
+        );
+        for column in streamer.update(center) {
+            self.collision.remove_column(column);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.remove_column(column);
+            }
+        }
+        // Keep results bounded on workers until a window/device exists.
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        if !renderer.is_ready() {
+            return;
+        }
+        let start = Instant::now();
+        for _ in 0..16 {
+            if start.elapsed().as_micros() >= 2000 {
+                break;
+            }
+            let Some(column) = streamer.try_next() else {
+                break;
+            };
+            if let Some(target) = self.spawn_pending {
+                let spawn_column = (
+                    (target.x.floor() as i32).div_euclid(16),
+                    (target.z.floor() as i32).div_euclid(16),
+                );
+                if column.column == spawn_column {
+                    let feet = column
+                        .collision
+                        .standing_spot_near(target)
+                        .map_or(target, |block| block + Vec3::new(0.5, 1.0, 0.5));
+                    self.body = Body::new(feet);
+                    self.player.position = self.body.eye_position();
+                    self.previous_position = self.player.position;
+                    self.accumulator = 0.0;
+                    self.spawn_pending = None;
+                    log::info!("Snapped streaming spawn to {:?}", feet);
+                }
+            }
+            renderer.set_column(column.column, &column.mesh.vertices, &column.mesh.indices);
+            self.collision
+                .insert_column(column.column, column.collision);
+            streamer.adopted(column.column, column.micros);
         }
     }
 
@@ -537,10 +566,8 @@ impl ApplicationHandler for App {
             // First resume: everything is created once, including the surface.
             None => match Renderer::new(Arc::clone(&window), &self.hand) {
                 Ok(mut renderer) => {
-                    // A mesh that finished loading while the window was being
-                    // created is uploaded now, so it is never lost.
-                    if let Some(geometry) = self.pending.take() {
-                        renderer.set_geometry(&geometry.vertices, &geometry.indices);
+                    if let Some(streamer) = &self.streamer {
+                        renderer.measure_stream_start(streamer.started);
                     }
                     self.renderer = Some(renderer);
                 }
@@ -650,6 +677,7 @@ impl ApplicationHandler for App {
         self.last_frame = now;
 
         self.poll_world();
+        self.poll_columns();
         self.advance(dt.min(MAX_FRAME_SECONDS));
 
         // Smoothed so the number is readable rather than flickering every frame.

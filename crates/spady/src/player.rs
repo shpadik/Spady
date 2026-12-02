@@ -16,12 +16,17 @@ use glam::{Mat4, Vec3};
 const FIELD_OF_VIEW_DEGREES: f32 = 70.0;
 
 /// Near clip distance. Close enough to walk right into a face without it
-/// vanishing, far enough to keep depth precision usable at [`FAR`].
+/// vanishing, far enough to keep depth precision usable at `far_plane()`.
 const NEAR: f32 = 0.1;
 
-/// Far clip distance: four thousand blocks, i.e. well beyond any single
-/// world's extent, so nothing is cut off by distance yet.
-const FAR: f32 = 4096.0;
+/// Far plane follows render distance, with slack for the edge of columns
+/// retained by the unload hysteresis. This also improves depth precision.
+fn far_plane() -> f32 {
+    // Include the furthest edge of a retained boundary column, not only its
+    // centre. Cache the environment lookup: projection is rebuilt every frame.
+    static FAR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FAR.get_or_init(|| (crate::streaming::render_distance() + 3) as f32 * 16.0)
+}
 
 /// How far the eyes sit above the feet, in blocks.
 pub const EYE_HEIGHT: f32 = 1.62;
@@ -107,7 +112,12 @@ impl Player {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
         // `perspective_rh` maps depth to wgpu's 0..1 clip range, unlike the
         // OpenGL variant which expects -1..1.
-        Mat4::perspective_rh(FIELD_OF_VIEW_DEGREES.to_radians(), aspect, NEAR, FAR)
+        Mat4::perspective_rh(
+            FIELD_OF_VIEW_DEGREES.to_radians(),
+            aspect,
+            NEAR,
+            far_plane(),
+        )
     }
 
     /// World-to-view matrix.

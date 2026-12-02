@@ -16,8 +16,8 @@
 //! A Bedrock chunk key is `[x i32][z i32][tag byte][y i8]` for the overworld and
 //! `[x i32][z i32][dimension i32][tag byte][y i8]` for other dimensions, all
 //! little-endian. The `0x2f` subchunk tag therefore sits at byte 8, not byte 0,
-//! so it cannot be used as a LevelDB key prefix; every scan here walks all keys
-//! and filters on the parsed [`ChunkKey`]. Only overworld records are read,
+//! so streaming seeks the eight-byte X/Z prefix and filters record shapes.
+//! Only the legacy [`load_world`] tool scans all keys. Only overworld records are read,
 //! because decoded subchunks carry no dimension.
 
 use std::error::Error;
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bedrock_leveldb::{
-    ChunkKey, ChunkRecordTag, Db, Dimension, OpenOptions, ReadOptions, VisitorControl,
+    CachePolicy, ChunkKey, ChunkRecordTag, Db, Dimension, OpenOptions, ReadOptions, VisitorControl,
 };
 
 /// Bedrock DB key tag for a subchunk record (`SubChunkPrefix`).
@@ -100,35 +100,31 @@ pub mod mesh;
 pub use mesh::{mesh_chunk, mesh_layer, mesh_world, ChunkMesh, Mesh, MeshVertex, WorldMesh};
 
 /// Storage statistics gathered from a world database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WorldStats {
     /// Number of overworld subchunk records stored in the database.
     pub subchunk_count: usize,
-    /// Wall-clock time for path resolution, opening the database, WAL replay,
-    /// and the key-only scan.
+    /// Wall-clock time for path resolution, database opening and WAL replay,
+    /// before the single decoding scan.
     pub duration_ms: u128,
-    /// Blocks in every structurally non-empty subchunk (4096 per subchunk).
+    /// Blocks in every successfully decoded non-empty subchunk (4096 each).
     pub decoded_blocks: u64,
-    /// Wall-clock time for the header pass: fetching each subchunk value and
-    /// parsing its version, layer count, and first-layer layout.
+    /// Legacy header-pass timing, now zero: headers/palettes decode together.
     pub decode_ms: u128,
-    /// Subchunk records whose structure could not be parsed.
+    /// Subchunk records whose structure or palettes could not be parsed.
     pub decode_errors: usize,
-    /// Sum of the `layer_count` byte of every subchunk record whose header
-    /// parsed. A record that fails before its layer count is readable
-    /// contributes nothing here.
+    /// Sum of readable layer counts on supported v8/v9 records, including
+    /// records whose palette later fails validation.
     pub layers_total: usize,
     /// Storage layers actually materialized into a palette and a block grid.
     ///
-    /// `layers_parsed < layers_total` means palette materialization failed for
-    /// the difference: normally a record whose later layer is malformed, since
-    /// the header pass only walks the first layer.
+    /// `layers_parsed < layers_total` means palette materialization failed.
+    /// A malformed record is never partially materialized.
     pub layers_parsed: usize,
     /// Palette entries whose name is not in the hardcoded ID table, counted
     /// once per palette slot (referenced by a block or not).
     pub unmapped_block_states: usize,
-    /// Wall-clock time for the palette pass: fetching each subchunk value again
-    /// and materializing every layer's block states and block grid.
+    /// Wall-clock time for the single scan and materialization of all layers.
     pub palette_ms: u128,
 }
 
@@ -271,7 +267,7 @@ pub struct SpadyWorld {
     pub chunks: Vec<ChunkData>,
 }
 
-/// Opens the world at `path` read-only, counts its subchunks, and materializes
+/// Opens the world at `path` read-only and materializes in one pass
 /// every layer's block states and block grid.
 ///
 /// Scan cost is a full key scan rather than a prefix scan, because a chunk key
@@ -294,67 +290,48 @@ pub fn load_world(path: &Path) -> Result<SpadyWorld, Box<dyn Error>> {
     };
     // Guard rail: a writable open could trigger recovery or compaction and
     // modify the player's world, which Spady must never do.
-    debug_assert!(options.read_only, "spady-world must open worlds read-only");
+    assert!(options.read_only, "spady-world must open worlds read-only");
 
     let db = Db::open(&db_dir, options)?;
 
-    let mut subchunk_count = 0_usize;
-    db.for_each_key(ReadOptions::default(), |key| {
-        // Only count well-formed overworld subchunk keys; every other record
-        // shape must not inflate the count.
-        if subchunk_coords(key).is_some() {
-            subchunk_count += 1;
-        }
-        Ok(VisitorControl::Continue)
-    })?;
     let duration_ms = started.elapsed().as_millis();
-
     let decode_started = Instant::now();
-    let mut decoded_blocks = 0_u64;
-    let mut decode_errors = 0_usize;
-    let mut layers_total = 0_usize;
+    let mut world = SpadyWorld {
+        stats: WorldStats::default(),
+        chunks: Vec::new(),
+    };
     db.for_each_entry_ref(ReadOptions::default(), |entry| {
-        if subchunk_coords(entry.key.as_bytes()).is_none() {
-            return Ok(VisitorControl::Continue);
-        }
-        match decode_subchunk_header(entry.value.as_bytes()) {
-            Ok(header) => {
-                layers_total += usize::from(header.layer_count);
-                if !header.is_empty {
-                    decoded_blocks += BLOCKS_PER_SUBCHUNK as u64;
-                }
-            }
-            Err(_) => decode_errors += 1,
-        }
+        accumulate_record(&mut world, entry.key.as_bytes(), entry.value.as_bytes());
         Ok(VisitorControl::Continue)
     })?;
-    let decode_ms = decode_started.elapsed().as_millis();
+    world.stats.duration_ms = duration_ms;
+    world.stats.palette_ms = decode_started.elapsed().as_millis();
+    Ok(world)
+}
 
-    let palette_started = Instant::now();
-    let mut layers_parsed = 0_usize;
-    let mut unmapped_block_states = 0_usize;
-    let mut chunks = Vec::new();
-    db.for_each_entry_ref(ReadOptions::default(), |entry| {
-        let key = entry.key.as_bytes();
-        let Some((x, z, index)) = subchunk_coords(key) else {
-            return Ok(VisitorControl::Continue);
-        };
-        // A failure here is already reported by the header pass for every layer
-        // it walks, so it must not be counted twice; a failure in a later layer
-        // shows up as a gap between `layers_total` and `layers_parsed`.
-        if let Ok(palettes) = decode_subchunk_palettes(entry.value.as_bytes()) {
-            layers_parsed += palettes.layers.len();
-            for layer in &palettes.layers {
-                unmapped_block_states += layer
-                    .palette
-                    .iter()
-                    .filter(|state| map_block_state_name(&state.name) == UNMAPPED_BLOCK_ID)
-                    .count();
-            }
-            // Empty markers and records with no layers carry no blocks, so they
-            // are not chunks the mesher can use.
+/// Accounts for and decodes a record exactly once. Bad records count as errors,
+/// never as air: callers can distinguish an unreadable column from an absent one.
+fn accumulate_record(world: &mut SpadyWorld, key: &[u8], bytes: &[u8]) {
+    let Some((x, z, index)) = subchunk_coords(key) else {
+        return;
+    };
+    world.stats.subchunk_count += 1;
+    if matches!(bytes.first(), Some(8 | 9)) {
+        world.stats.layers_total += bytes.get(1).copied().unwrap_or(0) as usize;
+    }
+    match decode_subchunk_palettes(bytes) {
+        Ok(palettes) => {
+            world.stats.layers_parsed += palettes.layers.len();
             if !palettes.layers.is_empty() {
-                chunks.push(ChunkData {
+                world.stats.decoded_blocks += BLOCKS_PER_SUBCHUNK as u64;
+                for layer in &palettes.layers {
+                    world.stats.unmapped_block_states += layer
+                        .palette
+                        .iter()
+                        .filter(|state| map_block_state_name(&state.name) == UNMAPPED_BLOCK_ID)
+                        .count();
+                }
+                world.chunks.push(ChunkData {
                     x,
                     z,
                     index,
@@ -362,24 +339,192 @@ pub fn load_world(path: &Path) -> Result<SpadyWorld, Box<dyn Error>> {
                 });
             }
         }
-        Ok(VisitorControl::Continue)
-    })?;
-    let palette_ms = palette_started.elapsed().as_millis();
+        Err(_) => world.stats.decode_errors += 1,
+    }
+}
 
-    Ok(SpadyWorld {
-        stats: WorldStats {
-            subchunk_count,
-            duration_ms,
-            decoded_blocks,
-            decode_ms,
-            decode_errors,
-            layers_total,
-            layers_parsed,
-            unmapped_block_states,
-            palette_ms,
-        },
-        chunks,
-    })
+/// One read-only database handle, shared by streaming workers. Opening does not
+/// enumerate world keys; a column seek touches only its coordinate prefix.
+/// No writable database operations are exposed by this type.
+pub struct WorldReader {
+    db: Db,
+    world_dir: PathBuf,
+}
+
+impl WorldReader {
+    /// Opens either a world directory or its `db` child without recovery/writes.
+    pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let db_dir = resolve_db_dir(path)?;
+        let options = OpenOptions {
+            read_only: true,
+            create_if_missing: false,
+            error_if_exists: false,
+            ..OpenOptions::default()
+        };
+        assert!(options.read_only, "spady-world must open worlds read-only");
+        Ok(Self {
+            db: Db::open(&db_dir, options)?,
+            world_dir: db_dir.parent().unwrap_or(path).to_path_buf(),
+        })
+    }
+
+    /// Reads and decodes only overworld subchunks under the eight-byte X/Z
+    /// prefix. Dimension-tagged and non-subchunk records are excluded.
+    pub fn read_column(&self, x: i32, z: i32) -> Result<SpadyWorld, Box<dyn Error>> {
+        self.read_column_timed(x, z).map(|(world, _, _)| world)
+    }
+
+    /// Like [`Self::read_column`], separating database traversal from decoding
+    /// for streaming telemetry. Decoder duration is subtracted from wall time.
+    pub fn read_column_timed(
+        &self,
+        x: i32,
+        z: i32,
+    ) -> Result<(SpadyWorld, std::time::Duration, std::time::Duration), Box<dyn Error>> {
+        let started = Instant::now();
+        let mut decode = std::time::Duration::ZERO;
+        let mut prefix = [0; 8];
+        prefix[..4].copy_from_slice(&x.to_le_bytes());
+        prefix[4..].copy_from_slice(&z.to_le_bytes());
+        let mut world = SpadyWorld {
+            stats: WorldStats::default(),
+            chunks: Vec::new(),
+        };
+        self.db.for_each_prefix_ref(
+            &prefix,
+            ReadOptions {
+                cache_policy: CachePolicy::Use,
+                ..ReadOptions::default()
+            },
+            |entry| {
+                let start = Instant::now();
+                accumulate_record(&mut world, entry.key.as_bytes(), entry.value.as_bytes());
+                decode += start.elapsed();
+                Ok(VisitorControl::Continue)
+            },
+        )?;
+        if world.stats.decode_errors != 0 {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "malformed subchunk in column").into(),
+            );
+        }
+        Ok((world, started.elapsed().saturating_sub(decode), decode))
+    }
+
+    /// Batched point-get alternative for reproducible seek benchmarks. Every
+    /// possible signed subchunk index is checked, not just today's -4..19 range.
+    pub fn read_column_point_gets(&self, x: i32, z: i32) -> Result<SpadyWorld, Box<dyn Error>> {
+        let mut key = [0; 10];
+        key[..4].copy_from_slice(&x.to_le_bytes());
+        key[4..8].copy_from_slice(&z.to_le_bytes());
+        key[8] = SUBCHUNK_PREFIX;
+        let mut world = SpadyWorld {
+            stats: WorldStats::default(),
+            chunks: Vec::new(),
+        };
+        let keys: Vec<_> = (i8::MIN..=i8::MAX)
+            .map(|y| {
+                key[9] = y as u8;
+                key.to_vec().into()
+            })
+            .collect();
+        let values = self.db.get_many_owned(
+            keys,
+            ReadOptions {
+                cache_policy: CachePolicy::Use,
+                ..ReadOptions::default()
+            },
+        )?;
+        for (y, value) in (i8::MIN..=i8::MAX).zip(values) {
+            key[9] = y as u8;
+            if let Some(value) = value {
+                accumulate_record(&mut world, &key, &value);
+            }
+        }
+        if world.stats.decode_errors != 0 {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "malformed subchunk in column").into(),
+            );
+        }
+        Ok(world)
+    }
+
+    /// Finds a spawn without scanning: the saved local player, then level.dat,
+    /// then the origin. Invalid or non-finite coordinates use the next fallback.
+    pub fn spawn_position(&self) -> [f32; 3] {
+        if let Ok(Some(bytes)) = self.db.get(b"~local_player") {
+            if let Some(pos) = parse_player_position(&bytes) {
+                return pos;
+            }
+        }
+        std::fs::read(self.world_dir.join("level.dat"))
+            .ok()
+            .and_then(|bytes| parse_level_spawn(&bytes))
+            .unwrap_or([0.0, 80.0, 0.0])
+    }
+}
+
+/// Visits root compound tags only, so an inventory item's nested `Pos` or
+/// `SpawnX` cannot override the player/world record. Existing bounded NBT
+/// skipping validates unknown fields without allocating their contents.
+fn root_tags(bytes: &[u8], mut visit: impl FnMut(u8, &str, usize)) -> Option<()> {
+    if *bytes.first()? != TAG_COMPOUND {
+        return None;
+    }
+    let (_, mut cursor) = read_nbt_string(bytes, 1).ok()?;
+    loop {
+        let tag = *bytes.get(cursor)?;
+        if tag == TAG_END {
+            return Some(());
+        }
+        let (name, payload) = read_nbt_string(bytes, cursor + 1).ok()?;
+        let next = skip_payload_depth(bytes, payload, tag, 0).ok()?;
+        visit(tag, &name, payload);
+        cursor = next;
+    }
+}
+
+/// Parses Bedrock's little-endian NBT `Pos` list of exactly three floats.
+#[must_use]
+pub fn parse_player_position(bytes: &[u8]) -> Option<[f32; 3]> {
+    let mut position = None;
+    root_tags(bytes, |tag, name, p| {
+        if tag == TAG_LIST
+            && name == "Pos"
+            && bytes[p] == TAG_FLOAT
+            && read_u32(bytes, p + 1).ok() == Some(3)
+        {
+            let pos =
+                std::array::from_fn(|i| f32::from_bits(read_u32(bytes, p + 5 + i * 4).unwrap()));
+            if valid_position(pos) {
+                position = Some(pos);
+            }
+        }
+    })?;
+    position
+}
+
+/// Parses level.dat's eight-byte header followed by little-endian root NBT.
+#[must_use]
+pub fn parse_level_spawn(bytes: &[u8]) -> Option<[f32; 3]> {
+    let bytes = bytes.get(8..)?;
+    let mut coordinates = [None; 3];
+    root_tags(bytes, |tag, name, p| {
+        if tag == TAG_INT {
+            if let Some(i) = ["SpawnX", "SpawnY", "SpawnZ"]
+                .iter()
+                .position(|&n| n == name)
+            {
+                coordinates[i] = read_u32(bytes, p).ok().map(|v| v as i32 as f32);
+            }
+        }
+    })?;
+    let pos = [coordinates[0]?, coordinates[1]?, coordinates[2]?];
+    valid_position(pos).then_some(pos)
+}
+
+fn valid_position(pos: [f32; 3]) -> bool {
+    pos.iter().all(|v| v.is_finite() && v.abs() < 30_000_000.0)
 }
 
 /// Parses an overworld subchunk key into `(chunk x, chunk z, subchunk index)`.
@@ -387,6 +532,9 @@ pub fn load_world(path: &Path) -> Result<SpadyWorld, Box<dyn Error>> {
 /// Returns `None` for every other record shape, including dimension-tagged
 /// subchunks (Nether, End), which `ChunkData` cannot represent.
 fn subchunk_coords(key: &[u8]) -> Option<(i32, i32, i8)> {
+    if key.len() != SUBCHUNK_KEY_LEN || key[8] != SUBCHUNK_PREFIX {
+        return None;
+    }
     let parsed = ChunkKey::parse(key)?;
     if parsed.tag != ChunkRecordTag::SubChunkPrefix
         || !matches!(parsed.dimension, Dimension::Overworld)
@@ -612,6 +760,10 @@ fn decode_layer(bytes: &[u8], offset: usize) -> Result<(SubchunkLayer, usize), S
         });
     }
 
+    let ids: Vec<_> = palette
+        .iter()
+        .map(|state| map_block_state_name(&state.name))
+        .collect();
     let indices_per_word = 32 / usize::from(bits_per_index);
     let mask = (1_u32 << bits_per_index) - 1;
     let mut block_grid = Vec::with_capacity(BLOCKS_PER_SUBCHUNK);
@@ -620,13 +772,13 @@ fn decode_layer(bytes: &[u8], offset: usize) -> Result<(SubchunkLayer, usize), S
         let slot = block % indices_per_word;
         let word = read_u32(bytes, word_offset)?;
         let index = ((word >> (slot * usize::from(bits_per_index))) & mask) as usize;
-        let Some(state) = palette.get(index) else {
+        let Some(&id) = ids.get(index) else {
             return Err(SubchunkParseError::PaletteIndexOutOfRange {
                 index,
                 palette_len: palette.len(),
             });
         };
-        block_grid.push(map_block_state_name(&state.name));
+        block_grid.push(id);
     }
 
     let layer = SubchunkLayer {
@@ -1081,6 +1233,110 @@ mod tests {
             out.extend_from_slice(layer);
         }
         out
+    }
+
+    #[test]
+    fn local_player_positions_use_little_endian_float_lists() {
+        let mut bytes = vec![TAG_COMPOUND, 0, 0, TAG_LIST, 3, 0];
+        bytes.extend(b"Pos");
+        bytes.push(TAG_FLOAT);
+        bytes.extend(3_i32.to_le_bytes());
+        for value in [-123.25_f32, 75.5, 16.75] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(TAG_END);
+        assert_eq!(parse_player_position(&bytes), Some([-123.25, 75.5, 16.75]));
+        for len in 0..bytes.len() {
+            assert_eq!(parse_player_position(&bytes[..len]), None);
+        }
+        let offset = 3 + 1 + 2 + 3 + 1 + 4;
+        bytes[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(parse_player_position(&bytes), None);
+    }
+
+    #[test]
+    fn level_dat_spawns_follow_the_eight_byte_header() {
+        let mut bytes = vec![0; 8];
+        bytes.extend([TAG_COMPOUND, 0, 0]);
+        for (name, value) in [("SpawnX", -123_i32), ("SpawnY", 70), ("SpawnZ", 456)] {
+            bytes.push(TAG_INT);
+            bytes.extend((name.len() as u16).to_le_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.push(TAG_END);
+        assert_eq!(parse_level_spawn(&bytes), Some([-123.0, 70.0, 456.0]));
+        assert_eq!(parse_level_spawn(&bytes[8..]), None);
+        assert_eq!(parse_level_spawn(&bytes[..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_single_pass_world_matches_individual_column_reads() {
+        use bedrock_leveldb::{WriteBatch, WriteOptions};
+        let dir = std::env::temp_dir().join(format!(
+            "spady-single-pass-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        let mut expected = Vec::new();
+        {
+            let db = Db::open(
+                dir.join("db"),
+                OpenOptions {
+                    create_if_missing: true,
+                    ..OpenOptions::default()
+                },
+            )
+            .unwrap();
+            let mut batch = WriteBatch::new();
+            for (x, z, y) in [(-1_i32, 2_i32, -4_i8), (-1, 2, 0), (3, -8, 1)] {
+                let value = subchunk(9, y, &[layer(0, 0, &[], &[entry("minecraft:stone", &[])])]);
+                let mut key = Vec::new();
+                key.extend(x.to_le_bytes());
+                key.extend(z.to_le_bytes());
+                key.extend([SUBCHUNK_PREFIX, y as u8]);
+                let palettes = decode_subchunk_palettes(&value).unwrap();
+                expected.push(ChunkData {
+                    x,
+                    z,
+                    index: y,
+                    layers: palettes.layers,
+                });
+                batch.put(key, value);
+            }
+            // An empty record counts in stats, not in the materialized grids.
+            let mut key = vec![0; 8];
+            key.extend([SUBCHUNK_PREFIX, 0]);
+            batch.put(key, vec![0]);
+            batch.put(b"~local_player".to_vec(), vec![TAG_COMPOUND, 0, 0, TAG_END]);
+            db.write(batch, WriteOptions::default()).unwrap();
+            db.flush().unwrap();
+        }
+        {
+            let reader = WorldReader::open(&dir).unwrap();
+            assert_eq!(reader.spawn_position(), [0.0, 80.0, 0.0]);
+            let mut world = load_world(&dir).unwrap();
+            world.chunks.sort_by_key(|c| (c.x, c.z, c.index));
+            expected.sort_by_key(|c| (c.x, c.z, c.index));
+            assert_eq!(world.chunks, expected);
+            assert_eq!(world.stats.subchunk_count, 4);
+            assert_eq!(world.stats.decode_errors, 0);
+            assert_eq!(world.stats.layers_total, 3);
+            assert_eq!(world.stats.layers_parsed, 3);
+            let mut columns = Vec::new();
+            for (x, z) in [(-1, 2), (3, -8), (0, 0), (100, 100)] {
+                let mut prefix = reader.read_column(x, z).unwrap().chunks;
+                let mut gets = reader.read_column_point_gets(x, z).unwrap().chunks;
+                prefix.sort_by_key(|c| c.index);
+                gets.sort_by_key(|c| c.index);
+                assert_eq!(prefix, gets);
+                columns.extend(prefix);
+            }
+            columns.sort_by_key(|c| (c.x, c.z, c.index));
+            assert_eq!(world.chunks, columns);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
