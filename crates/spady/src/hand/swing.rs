@@ -15,15 +15,19 @@
 //! `variable.first_person_item_rotation_factor` at `1.0`, the value Bedrock uses
 //! when the main hand is the one swinging.
 //!
-//! Cinnabar's bare-arm camera stack (`legacy_first_person_arm`) is deliberately
-//! not used: it re-derives Bedrock's empty-hand pose in a rig frame of its own,
-//! so applying it to a rig that already carries that pose would place the arm
-//! twice. Its walk bob and projection are kept, because those are frame-free.
+//! The placement is the one modern Bedrock uses for the first-person rig (and
+//! Cinnabar's non-legacy hand path with it): the player model is drawn in view
+//! space as a zero-yaw actor with its feet one eye height below the camera, and
+//! the pack's first-person animations do the rest. The old Bedrock 1.12 bare-arm
+//! stack is deliberately not used: it re-derives the empty-hand pose in a frame
+//! of its own, so applying it to a rig that already carries that pose would
+//! place the arm twice.
 
 use glam::{Mat4, Vec3};
 use std::f32::consts::PI;
 
-use crate::hand::rig::{Pose, UNIT};
+use crate::hand::rig::{Pose, FIRST_PERSON_LIFT, UNIT};
+use crate::player::EYE_HEIGHT;
 
 /// Walking phase added per block travelled.
 const WALK_GAIN: f32 = 0.6;
@@ -189,13 +193,17 @@ pub fn arm_pose(pose: HandPose) -> Pose {
 
 /// Model units in Bedrock model space, straight to camera-space blocks.
 ///
-/// The eye goes to the camera and the model's `+Z` - the way the model faces -
-/// becomes the camera's `-Z`. The arm's own pose then puts the forearm in the
-/// bottom right of the frame, and the walk bob is applied by the caller.
+/// This is how Bedrock places the first-person rig: a zero-yaw actor drawn in
+/// view space, feet [`EYE_HEIGHT`] below the camera (plus the root's
+/// [`FIRST_PERSON_LIFT`]). The model's authored frame is a mirror image of the
+/// drawn one; flipping `z` is that mirror, and it also turns the model's front
+/// (`-Z`) towards the camera, so the camera looks out along the model's back.
+/// The pack's empty-hand pose then puts the forearm in the bottom right of the
+/// frame, and the walk bob is applied by the caller.
 #[must_use]
 pub fn camera_from_model() -> Mat4 {
-    Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
-        * Mat4::from_translation(-crate::hand::rig::EYE * UNIT)
+    Mat4::from_translation(Vec3::new(0.0, FIRST_PERSON_LIFT - EYE_HEIGHT, 0.0))
+        * Mat4::from_scale(Vec3::new(1.0, 1.0, -1.0))
         * Mat4::from_scale(Vec3::splat(UNIT))
 }
 
@@ -224,17 +232,20 @@ mod tests {
     }
 
     #[test]
-    fn the_model_is_placed_by_the_eye_and_faces_the_camera() {
-        // The model's eye is the camera, a block and a half below the origin.
-        let origin = camera_from_model().transform_point3(Vec3::ZERO);
-        assert!(
-            (origin - Vec3::new(0.0, -1.5, 0.0)).length() < 1e-5,
-            "{origin:?}"
-        );
-        // The model faces `+Z`, so the camera looks along the model's back:
-        // what is in front of the model is behind the camera.
-        let front = camera_from_model().transform_point3(Vec3::new(0.0, 24.0, 4.0));
-        assert!(front.z < -origin.z, "{front:?}");
+    fn the_model_stands_one_eye_height_below_the_camera() {
+        // The model's feet are one eye height below the camera, lifted by the
+        // first-person root's 1/128 of a block.
+        let feet = camera_from_model().transform_point3(Vec3::ZERO);
+        let expected = Vec3::new(0.0, FIRST_PERSON_LIFT - EYE_HEIGHT, 0.0);
+        assert!((feet - expected).length() < 1e-6, "{feet:?}");
+        // The model's back (`+Z`) is in front of the camera and its front
+        // (`-Z`, where the face is) behind it.
+        let back = camera_from_model().transform_point3(Vec3::new(0.0, 24.0, 4.0));
+        let front = camera_from_model().transform_point3(Vec3::new(0.0, 24.0, -4.0));
+        assert!(back.z < 0.0 && front.z > 0.0, "{back:?} {front:?}");
+        // And it is a mirror, which is what turns Bedrock's authored geometry
+        // the right way round.
+        assert!(camera_from_model().determinant() < 0.0);
     }
 
     #[test]
