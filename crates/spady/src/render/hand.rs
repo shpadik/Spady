@@ -1,10 +1,12 @@
 //! The first-person arm: skin texture, pipeline and the draw call.
 //!
 //! The hand is drawn in its own pass, after the world, with the depth buffer
-//! cleared first and depth writes off. That is what puts it in front of
-//! everything: an arm that clipped against a wall the player is standing
-//! against would disappear into the blockwork. Depth testing stays on, so the
-//! arm's own faces still sort against each other.
+//! cleared first. That is what puts it in front of everything: an arm that
+//! clipped against a wall the player is standing against would disappear into
+//! the blockwork. Inside the pass the arm writes and tests depth like any other
+//! solid: faces are not culled, so without depth writes the far side of the box
+//! would be painted over the near side in index order and the arm would be
+//! drawn inside out.
 //!
 //! The vertices arrive already posed. [`Mesh::pose_into`] runs the shoulder's
 //! swing and the camera placement on the CPU - there are only forty-eight
@@ -238,16 +240,7 @@ impl HandPass {
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: super::DEPTH_FORMAT,
-                // The pass clears depth and nothing else is drawn after the
-                // hand, so writing it back would be work with no effect. The
-                // comparison still keeps the arm's own faces sorted.
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
+            depth_stencil: Some(depth_state()),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -354,9 +347,32 @@ impl HandPass {
     }
 }
 
+/// Depth for the hand pass.
+///
+/// The pass clears depth first, so the world never hides the arm, but the arm
+/// must still *write* depth: a comparison against a buffer nothing writes to
+/// passes every fragment, and the box's far faces would then cover its near
+/// faces wherever they happen to be drawn later.
+fn depth_state() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: super::DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Less),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arm_writes_depth_so_its_far_faces_stay_hidden() {
+        let depth = depth_state();
+        assert_eq!(depth.depth_write_enabled, Some(true));
+        assert_eq!(depth.depth_compare, Some(wgpu::CompareFunction::Less));
+    }
 
     #[test]
     fn the_hand_shader_parses_and_validates() {
