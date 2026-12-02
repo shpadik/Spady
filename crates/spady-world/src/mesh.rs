@@ -23,9 +23,10 @@
 //!
 //! # Borders
 //!
-//! Each layer is meshed in isolation with one block of empty space padding, so
-//! faces on a subchunk's outer border are always emitted. Culling those against
-//! neighbouring subchunks is a later step.
+//! Column meshes use neighbouring subchunks as padding, including a read-only
+//! halo of adjacent columns. Missing or malformed layers remain air. Layers
+//! only occlude the matching storage layer, preserving waterlogged geometry.
+//! The standalone layer/chunk helpers retain isolated, empty-padding semantics.
 
 use std::time::Instant;
 
@@ -64,6 +65,59 @@ pub struct MeshVertex {
     pub normal: Vec3,
     /// Hardcoded block ID of the block this vertex belongs to.
     pub block_id: u32,
+}
+
+/// Compact terrain upload, with positions relative to a column's X/Z origin.
+///
+/// Word 0 holds X (5 bits), Z (5), Y + 2048 (13), and an axis normal (3).
+/// Word 1 preserves the entire material ID. Inclusive section corners fit in
+/// X/Z 0..=16 and Y -2048..=2048, including the top of section 127.
+/// CPU meshes stay float-based for arbitrary tool geometry; runtime columns
+/// upload this representation and share one origin per draw, not per vertex.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PackedMeshVertex {
+    /// Packed local coordinates and outward axis normal.
+    pub geometry: u32,
+    /// Full block ID, without narrowing or truncation.
+    pub block_id: u32,
+}
+
+impl PackedMeshVertex {
+    /// Returns `None` for non-voxel/tool geometry instead of silently quantizing
+    /// it. The renderer falls back to the full float layout for such a column.
+    #[must_use]
+    pub fn pack(vertex: MeshVertex, column: (i32, i32)) -> Option<Self> {
+        let p = vertex.position - Vec3::new(column.0 as f32 * 16.0, 0.0, column.1 as f32 * 16.0);
+        if !p.is_finite()
+            || p.fract() != Vec3::ZERO
+            || p.x < 0.0
+            || p.x > 16.0
+            || p.z < 0.0
+            || p.z > 16.0
+            || p.y < -2048.0
+            || p.y > 2048.0
+        {
+            return None;
+        }
+        let normal = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ]
+        .iter()
+        .position(|&n| n == vertex.normal)? as u32;
+        Some(Self {
+            geometry: p.x as u32
+                | ((p.z as u32) << 5)
+                | (((p.y as i32 + 2048) as u32) << 10)
+                | (normal << 23),
+            block_id: vertex.block_id,
+        })
+    }
 }
 
 /// A vertex/index buffer for quads.
@@ -198,17 +252,74 @@ impl Default for ColumnMesher {
 
 impl ColumnMesher {
     /// Appends every subchunk layer to one column buffer without intermediate
-    /// meshes or copies. Border faces deliberately match the legacy mesher.
+    /// meshes or copies, culling borders between vertically adjacent sections.
     #[must_use]
     pub fn mesh(&mut self, chunks: &[ChunkData]) -> Mesh {
+        self.mesh_with_neighbors(chunks, &[])
+    }
+
+    /// Meshes `chunks` with a read-only halo of neighbouring columns.
+    ///
+    /// Only target chunks emit geometry. The halo need not be resident on the
+    /// GPU: this world reader is immutable, so faces hidden by its solids will
+    /// still be hidden when that column streams in. Unknown neighbours remain
+    /// air, avoiding holes on damaged or absent data.
+    #[must_use]
+    pub fn mesh_with_neighbors(&mut self, chunks: &[ChunkData], halo: &[ChunkData]) -> Mesh {
+        let lookup: std::collections::HashMap<_, _> = chunks
+            .iter()
+            .chain(halo)
+            .map(|c| ((c.x, c.z, c.index), c))
+            .collect();
         let mut out = Mesh::default();
         for chunk in chunks {
-            for layer in &chunk.layers {
-                mesh_layer_into(
+            for (layer_index, layer) in chunk.layers.iter().enumerate() {
+                // Resolve six layers once, not one hash lookup per padding
+                // voxel (1,536 lookups per layer otherwise).
+                let neighbors = [
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ]
+                .map(|(dx, dy, dz)| {
+                    chunk
+                        .index
+                        .checked_add(dy)
+                        .and_then(|y| lookup.get(&(chunk.x + dx, chunk.z + dz, y)))
+                        .and_then(|c| c.layers.get(layer_index))
+                        .filter(|l| l.block_grid.len() == BLOCKS_PER_SUBCHUNK)
+                });
+                let neighbor = |x: i32, y: i32, z: i32| {
+                    let side = if x < 0 {
+                        0
+                    } else if x >= 16 {
+                        1
+                    } else if y < 0 {
+                        2
+                    } else if y >= 16 {
+                        3
+                    } else if z < 0 {
+                        4
+                    } else {
+                        5
+                    };
+                    neighbors[side].map_or(AIR_BLOCK_ID, |l| {
+                        l.block_grid[grid_index(
+                            x.rem_euclid(16) as usize,
+                            y.rem_euclid(16) as usize,
+                            z.rem_euclid(16) as usize,
+                        )]
+                    })
+                };
+                mesh_layer_padded(
                     layer,
                     subchunk_origin(chunk.x, chunk.z, chunk.index),
                     self,
                     &mut out,
+                    &neighbor,
                 );
             }
         }
@@ -238,6 +349,18 @@ fn mesh_layer_into(
     scratch: &mut ColumnMesher,
     out: &mut Mesh,
 ) {
+    mesh_layer_padded(layer, origin, scratch, out, &|_, _, _| AIR_BLOCK_ID);
+}
+
+/// Fills only the six face slabs: greedy meshing never needs diagonal halo
+/// cells for visibility, and copying whole neighbour grids would waste work.
+fn mesh_layer_padded(
+    layer: &SubchunkLayer,
+    origin: Vec3,
+    scratch: &mut ColumnMesher,
+    out: &mut Mesh,
+    neighbor: &impl Fn(i32, i32, i32) -> u16,
+) {
     if layer.block_grid.len() != BLOCKS_PER_SUBCHUNK
         || layer.block_grid.iter().all(|&id| id == AIR_BLOCK_ID)
     {
@@ -256,6 +379,22 @@ fn mesh_layer_into(
                 }
                 let padded = PaddedShape::linearize([x as u32 + 1, y as u32 + 1, z as u32 + 1]);
                 voxels[padded as usize] = VoxelCell(block_id);
+            }
+        }
+    }
+
+    for a in 0..16_u32 {
+        for b in 0..16_u32 {
+            for (padded, local) in [
+                ([0, a + 1, b + 1], [-1, a as i32, b as i32]),
+                ([17, a + 1, b + 1], [16, a as i32, b as i32]),
+                ([a + 1, 0, b + 1], [a as i32, -1, b as i32]),
+                ([a + 1, 17, b + 1], [a as i32, 16, b as i32]),
+                ([a + 1, b + 1, 0], [a as i32, b as i32, -1]),
+                ([a + 1, b + 1, 17], [a as i32, b as i32, 16]),
+            ] {
+                voxels[PaddedShape::linearize(padded) as usize] =
+                    VoxelCell(neighbor(local[0], local[1], local[2]));
             }
         }
     }
@@ -444,6 +583,165 @@ mod tests {
             plane_span_sum,
             "unexpected quad extent {span:?}"
         );
+    }
+
+    fn section(x: i32, z: i32, index: i8, id: u16) -> ChunkData {
+        ChunkData {
+            x,
+            z,
+            index,
+            layers: vec![layer_of(solid(id))],
+        }
+    }
+
+    #[test]
+    fn solid_neighbors_cull_all_six_section_borders() {
+        let target = section(-2, 3, -1, 1);
+        let halo = [
+            section(-3, 3, -1, 2),
+            section(-1, 3, -1, 2),
+            section(-2, 2, -1, 2),
+            section(-2, 4, -1, 2),
+            section(-2, 3, -2, 2),
+            section(-2, 3, 0, 2),
+        ];
+        let mut mesher = ColumnMesher::default();
+        assert_eq!(mesher.mesh(std::slice::from_ref(&target)).quad_count(), 6);
+        for neighbor in &halo {
+            assert_eq!(
+                mesher
+                    .mesh_with_neighbors(
+                        std::slice::from_ref(&target),
+                        std::slice::from_ref(neighbor)
+                    )
+                    .quad_count(),
+                5
+            );
+        }
+        assert!(mesher.mesh_with_neighbors(&[target], &halo).is_empty());
+        // Scratch must not leave stale padding after an unload/missing halo.
+        assert_eq!(mesher.mesh(&[section(-2, 3, -1, 1)]).quad_count(), 6);
+    }
+
+    #[test]
+    fn sparse_border_padding_keeps_the_other_faces_and_correct_axes() {
+        let mut mesher = ColumnMesher::default();
+        for (dx, dy, dz, a, b) in [
+            (-1, 0, 0, (0, 3, 7), (15, 3, 7)),
+            (1, 0, 0, (15, 3, 7), (0, 3, 7)),
+            (0, -1, 0, (3, 0, 7), (3, 15, 7)),
+            (0, 1, 0, (3, 15, 7), (3, 0, 7)),
+            (0, 0, -1, (3, 7, 0), (3, 7, 15)),
+            (0, 0, 1, (3, 7, 15), (3, 7, 0)),
+        ] {
+            let mut target = section(-2, 3, -1, 0);
+            target.layers[0] = layer_of(grid_with(&[(a.0, a.1, a.2, 1)]));
+            let mut neighbor = section(-2 + dx, 3 + dz, -1 + dy, 0);
+            neighbor.layers[0] = layer_of(grid_with(&[(b.0, b.1, b.2, 1)]));
+            assert_eq!(
+                mesher
+                    .mesh_with_neighbors(&[target], &[neighbor])
+                    .quad_count(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_sections_and_world_height_endpoints_are_safe() {
+        let mut mesher = ColumnMesher::default();
+        assert_eq!(
+            mesher
+                .mesh(&[section(0, 0, -1, 1), section(0, 0, 0, 1)])
+                .quad_count(),
+            10
+        );
+        assert_eq!(mesher.mesh(&[section(0, 0, i8::MIN, 1)]).quad_count(), 6);
+        assert_eq!(mesher.mesh(&[section(0, 0, i8::MAX, 1)]).quad_count(), 6);
+    }
+
+    #[test]
+    fn water_border_rules_and_storage_layers_are_preserved() {
+        let mut mesher = ColumnMesher::default();
+        let opaque = [section(0, 0, 0, 1)];
+        let water = [section(1, 0, 0, WATER_BLOCK_ID)];
+        assert_eq!(mesher.mesh_with_neighbors(&opaque, &water).quad_count(), 6);
+        assert_eq!(mesher.mesh_with_neighbors(&water, &opaque).quad_count(), 5);
+        assert_eq!(
+            mesher
+                .mesh_with_neighbors(&[section(0, 0, 0, WATER_BLOCK_ID)], &water)
+                .quad_count(),
+            5
+        );
+        let mut logged = section(0, 0, 0, 1);
+        logged.layers.push(layer_of(solid(WATER_BLOCK_ID)));
+        // A neighbour's primary solid layer must not hide secondary water.
+        let mesh = mesher.mesh_with_neighbors(&[logged], &[section(1, 0, 0, 1)]);
+        assert_eq!(mesh.quad_count(), 11);
+    }
+
+    #[test]
+    fn missing_and_malformed_neighbors_remain_air() {
+        let mut mesher = ColumnMesher::default();
+        let mut bad = section(1, 0, 0, 1);
+        bad.layers[0].block_grid.clear();
+        assert_eq!(
+            mesher
+                .mesh_with_neighbors(&[section(0, 0, 0, 1)], &[bad])
+                .quad_count(),
+            6
+        );
+    }
+
+    #[test]
+    fn packed_vertices_roundtrip_every_axis_and_extreme_corner() {
+        assert_eq!(std::mem::size_of::<PackedMeshVertex>(), 8);
+        assert_eq!(std::mem::offset_of!(PackedMeshVertex, geometry), 0);
+        assert_eq!(std::mem::offset_of!(PackedMeshVertex, block_id), 4);
+        let normals = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        for x in [0, 16] {
+            for z in [0, 16] {
+                for y in [-2048, -1, 0, 2048] {
+                    for (index, &normal) in normals.iter().enumerate() {
+                        let position = Vec3::new(-32.0 + x as f32, y as f32, 48.0 + z as f32);
+                        let vertex = MeshVertex {
+                            position,
+                            normal,
+                            block_id: u32::MAX,
+                        };
+                        let packed = PackedMeshVertex::pack(vertex, (-2, 3)).unwrap();
+                        let bits = packed.geometry;
+                        assert_eq!(bits & 31, x);
+                        assert_eq!((bits >> 5) & 31, z);
+                        assert_eq!(((bits >> 10) & 8191) as i32 - 2048, y);
+                        assert_eq!((bits >> 23) & 7, index as u32);
+                        assert_eq!(packed.block_id, u32::MAX);
+                    }
+                }
+            }
+        }
+        for position in [
+            Vec3::splat(f32::NAN),
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(17.0, 0.0, 0.0),
+        ] {
+            assert!(PackedMeshVertex::pack(
+                MeshVertex {
+                    position,
+                    normal: Vec3::Y,
+                    block_id: 1
+                },
+                (0, 0)
+            )
+            .is_none());
+        }
     }
 
     #[test]

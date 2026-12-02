@@ -1,0 +1,121 @@
+//! Deterministic generated terrain benchmark; no world file or display needed.
+//! `cargo run --release -p spady --example fpsbench -- [--gpu OUTPUT.rgba]`
+//! Counts are submitted geometry after column frustum culling, not fragments
+//! surviving GPU back-face/depth tests. CPU mesh timing excludes disk I/O.
+use glam::{Mat4, Vec3};
+use spady::hand::HandAssets;
+use spady::render::{Renderer, WorldBounds};
+use spady::streaming::columns_in_radius;
+use spady_world::mesh::{ColumnMesher, PackedMeshVertex};
+use spady_world::{ChunkData, Mesh, MeshVertex, SubchunkLayer};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+fn terrain(x: i32, z: i32) -> Vec<ChunkData> {
+    (-1..6)
+        .map(|index| {
+            let mut grid = vec![0; 4096];
+            for lx in 0..16 {
+                for lz in 0..16 {
+                    let wx = x * 16 + lx;
+                    let wz = z * 16 + lz;
+                    let height = 48
+                        + ((wx as f64 * 0.043).sin() * 12.0 + (wz as f64 * 0.051).cos() * 9.0)
+                            as i32;
+                    for ly in 0..16 {
+                        let y = i32::from(index) * 16 + ly;
+                        grid[(lx * 256 + lz * 16 + ly) as usize] = if y == height {
+                            3
+                        } else if y > height && y <= 44 {
+                            4
+                        } else if y > height {
+                            0
+                        } else if y >= height - 3 {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                }
+            }
+            ChunkData {
+                x,
+                z,
+                index,
+                layers: vec![SubchunkLayer {
+                    bits_per_index: 3,
+                    palette_type: 0,
+                    palette: Vec::new(),
+                    block_grid: grid,
+                }],
+            }
+        })
+        .collect()
+}
+
+fn main() {
+    spady::init_logging();
+    let args: Vec<_> = std::env::args().collect();
+    let columns = columns_in_radius((0, 0), 12);
+    let source: BTreeMap<_, _> = (-13..=13)
+        .flat_map(|x| (-13..=13).map(move |z| ((x, z), terrain(x, z))))
+        .collect();
+    let mut mesher = ColumnMesher::default();
+    let mut meshes: Vec<((i32, i32), Mesh)> = Vec::new();
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        meshes = columns
+            .iter()
+            .map(|&column| {
+                let chunks = &source[&column];
+                let halo: Vec<_> = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .flat_map(|(dx, dz)| source[&(column.0 + dx, column.1 + dz)].iter().cloned())
+                    .collect();
+                (column, mesher.mesh_with_neighbors(chunks, &halo))
+            })
+            .collect();
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    let eye = Vec3::new(8.0, 90.0, 8.0);
+    let view = Mat4::perspective_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1, 240.0)
+        * Mat4::look_at_rh(eye, Vec3::new(150.0, 45.0, 70.0), Vec3::Y);
+    let visible: Vec<_> = meshes
+        .iter()
+        .filter(|(_, m)| !m.is_empty() && WorldBounds::of(&m.vertices).in_frustum(view))
+        .collect();
+    let vertices: usize = visible.iter().map(|(_, m)| m.vertices.len()).sum();
+    let triangles: usize = visible.iter().map(|(_, m)| m.indices.len() / 3).sum();
+    let total_vertices: usize = meshes.iter().map(|(_, m)| m.vertices.len()).sum();
+    let total_triangles: usize = meshes.iter().map(|(_, m)| m.indices.len() / 3).sum();
+    let stride = std::mem::size_of::<PackedMeshVertex>();
+    println!("resident_columns={} visible_columns={} total_vertices={} total_triangles={} total_vertex_bytes={} submitted_vertices={} submitted_triangles={} submitted_vertex_bytes={} vertex_stride={} mesh_ms_median={:.3}", columns.len(),visible.len(),total_vertices,total_triangles,total_vertices*stride,vertices,triangles,vertices*stride,stride,times[2]);
+    // Force every generated runtime vertex through the actual upload encoder.
+    for (column, m) in &meshes {
+        for &v in &m.vertices {
+            assert!(PackedMeshVertex::pack(v, *column).is_some());
+        }
+    }
+    if let Some(i) = args.iter().position(|s| s == "--gpu") {
+        let mut renderer =
+            Renderer::new_headless(640, 360, &HandAssets::embedded()).expect("headless adapter");
+        renderer.set_view(view);
+        renderer.set_fps(0.0);
+        for (column, mesh) in &meshes {
+            renderer.set_column(*column, &mesh.vertices, &mesh.indices);
+        }
+        for _ in 0..3 {
+            renderer.render_to_rgba().expect("warmup");
+        }
+        let start = Instant::now();
+        let mut frame = None;
+        for _ in 0..10 {
+            frame = Some(renderer.render_to_rgba().expect("GPU frame"));
+        }
+        println!("offscreen_render_plus_readback_ms_mean={:.3} (software adapter, NOT device FPS or CPU-only frame time)",start.elapsed().as_secs_f64()*100.0);
+        std::fs::write(&args[i + 1], &frame.unwrap().pixels).unwrap();
+    }
+    let _ = std::mem::size_of::<MeshVertex>();
+}
