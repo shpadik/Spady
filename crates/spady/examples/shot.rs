@@ -372,7 +372,7 @@ fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[
     const AMBIENT: f32 = 0.62;
 
     let projection = frame.projection;
-    let light = Vec3::new(-0.35, 0.55, -0.75).normalize();
+    let light = Vec3::new(-0.35, 0.55, 0.75).normalize();
     // A fresh buffer: the hand's own pass clears depth before it draws.
     let mut depth = vec![0.0_f32; width * height];
 
