@@ -12,9 +12,11 @@
 //! The arm sits where Bedrock's own first-person pose puts it, and Cinnabar's
 //! Bedrock 1.12 rules move it:
 //!
-//! * [`swing::camera_from_model`] moves the model's eye to the camera and faces
-//!   the model's `+Z` at it, so the arm's pose ([`rig::EMPTY_HAND_ROTATION`]) is
-//!   all that places the forearm in the bottom right;
+//! * [`swing::camera_from_model`] stands the model in view space with its feet
+//!   one eye height below the camera, as Bedrock does for the first-person rig,
+//!   so the pack's own empty-hand pose ([`rig::EMPTY_HAND_POSITION`],
+//!   [`rig::EMPTY_HAND_ROTATION`]) is all that places the forearm in the bottom
+//!   right;
 //! * [`swing::HandPose`] is the attack progress;
 //! * [`swing::arm_pose`] is Bedrock's own `attack_rotation` animation, the swing
 //!   the arm plays while the player attacks;
@@ -50,8 +52,9 @@ const SKIN_PNG: &[u8] = include_bytes!("../../../../minecraftassets/textures/ent
 pub const HAND_FOV_DEGREES: f32 = 70.0;
 
 /// Near plane of the hand's projection. Much closer than the world camera's,
-/// because the arm sits a fraction of a block from the eye.
-pub const HAND_NEAR: f32 = 0.05;
+/// because the arm sits a fraction of a block from the eye; this is the near
+/// plane Cinnabar's camera uses too.
+pub const HAND_NEAR: f32 = 0.025;
 
 /// Far plane of the hand's projection. Nothing in the hand is further away than
 /// a few blocks, so a short distance keeps every bit of depth precision for the
@@ -200,6 +203,7 @@ pub fn hand_projection(width: u32, height: u32) -> Mat4 {
 mod tests {
     use super::*;
     use glam::Vec3;
+    use rig::HandVertex;
 
     /// The arm at rest, in camera space.
     fn rest(assets: &HandAssets) -> Mesh {
@@ -277,6 +281,92 @@ mod tests {
         );
         assert!(max_y < 0.0, "the arm is above the eye line: {max_y}");
         assert!(min_y < -1.0, "the arm does not run off the bottom: {min_y}");
+    }
+
+    /// The posed faces of one box, four vertices each.
+    fn faces(mesh: &Mesh, part: usize) -> Vec<&[HandVertex]> {
+        let part = &mesh.parts[part];
+        mesh.vertices[part.first_vertex..part.first_vertex + part.vertex_count]
+            .chunks_exact(4)
+            .collect()
+    }
+
+    #[test]
+    fn every_posed_normal_points_out_of_the_arm() {
+        // A wrong sign here inverts the lighting: the faces the player sees
+        // would be shaded as if they faced away from the light.
+        let assets = HandAssets::embedded();
+        for swing in [0.0, 0.25, 0.5, 0.75] {
+            let mesh = assets.posed(HandPose { swing }, Mat4::IDENTITY);
+            for part in 0..mesh.parts.len() {
+                let faces = faces(&mesh, part);
+                let middle = faces
+                    .iter()
+                    .flat_map(|face| face.iter())
+                    .map(|vertex| Vec3::from(vertex.position))
+                    .sum::<Vec3>()
+                    / (faces.len() * 4) as f32;
+                for face in faces {
+                    let centre = face
+                        .iter()
+                        .map(|vertex| Vec3::from(vertex.position))
+                        .sum::<Vec3>()
+                        / 4.0;
+                    let normal = Vec3::from(face[0].normal);
+                    assert!(
+                        normal.dot(centre - middle) > 0.0,
+                        "an inward normal at swing {swing}: {face:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The posed corner of `face` at one corner of its UV rectangle.
+    fn corner(face: &[HandVertex], u_low: bool, v_low: bool) -> Vec3 {
+        let pick = |axis: usize, low: bool| {
+            let values = face.iter().map(|vertex| vertex.uv[axis]);
+            if low {
+                values.fold(f32::MAX, f32::min)
+            } else {
+                values.fold(f32::MIN, f32::max)
+            }
+        };
+        let want = [pick(0, u_low), pick(1, v_low)];
+        Vec3::from(
+            face.iter()
+                .find(|vertex| vertex.uv == want)
+                .expect("a face's corners are its UV rectangle's corners")
+                .position,
+        )
+    }
+
+    #[test]
+    fn every_face_reads_the_way_bedrock_draws_it() {
+        // Seen from outside a face, `u` must grow to the viewer's right and `v`
+        // downwards, as on the skin itself; then `du x dv` points into the
+        // face. A mirrored face (the skin flipped left to right) fails this.
+        //
+        // The one exception is box UV's own: the bottom is mapped as if seen
+        // from above, through the box, so from below it reads mirrored. That
+        // is how vanilla (and Cinnabar) draw it, so it is pinned here too.
+        let assets = HandAssets::embedded();
+        let mesh = rest(&assets);
+        for part in 0..mesh.parts.len() {
+            for (index, face) in faces(&mesh, part).into_iter().enumerate() {
+                let top_left = corner(face, true, true);
+                let along_u = corner(face, false, true) - top_left;
+                let along_v = corner(face, true, false) - top_left;
+                let normal = Vec3::from(face[0].normal);
+                let reads_right = along_u.cross(along_v).dot(normal) < 0.0;
+                // Faces are emitted north, south, west, east, up, down.
+                let bottom = index == 5;
+                assert_eq!(
+                    reads_right, !bottom,
+                    "face {index} of part {part}: {face:?}"
+                );
+            }
+        }
     }
 
     /// The arm's centre of mass in camera space.
