@@ -36,6 +36,7 @@
 //! limited by the device rather than by the display's refresh, and the current
 //! rate is drawn in the corner by [`hud`].
 
+pub mod benchmark_ui;
 mod hand;
 mod hud;
 
@@ -46,6 +47,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use self::hand::HandPass;
+use crate::benchmark::{single_line, DrawStats};
 use crate::hand::{HandAssets, HandPose};
 use hud::Hud;
 
@@ -232,6 +234,8 @@ pub struct Renderer {
     /// The crosshair and corner readout, and the rate the readout last showed.
     hud: Hud,
     fps: f32,
+    last_draw: DrawStats,
+    presented: u64,
 }
 
 impl Renderer {
@@ -315,6 +319,8 @@ impl Renderer {
             hand,
             hud,
             fps: 0.0,
+            last_draw: DrawStats::default(),
+            presented: 0,
         };
         renderer.resume(&window)?;
         Ok(renderer)
@@ -424,6 +430,8 @@ impl Renderer {
             hand,
             hud,
             fps: 0.0,
+            last_draw: DrawStats::default(),
+            presented: 0,
         })
     }
 
@@ -609,6 +617,82 @@ impl Renderer {
         self.fps = fps;
     }
 
+    /// The same panel is used on-device and by the offscreen proof harness.
+    pub fn set_benchmark_overlay(&mut self, overlay: benchmark_ui::Overlay) {
+        self.hud.panel.overlay = overlay;
+    }
+    pub fn set_benchmark_scale_factor(&mut self, scale: f32) {
+        self.hud.panel.scale = scale;
+    }
+
+    /// Number of queue presents, not redraw requests or physical display flips.
+    pub fn presented_frames(&self) -> u64 {
+        self.presented
+    }
+
+    pub fn last_draw_stats(&self) -> DrawStats {
+        self.last_draw
+    }
+
+    /// Snapshot actual surface/adapter state at the end of warmup. Requested
+    /// Auto modes are resolved by wgpu, so list the supported modes too rather
+    /// than pretending the request is the actual physical display cadence.
+    pub fn benchmark_metadata(&self) -> String {
+        let info = self.adapter.get_info();
+        let (width, height, present, modes, resolved, latency) = if let Some(s) = &self.surface {
+            let supported = s.surface.get_capabilities(&self.adapter).present_modes;
+            let resolved = resolve_present_mode(s.config.present_mode, &supported);
+            (
+                s.config.width,
+                s.config.height,
+                format!("{:?}", s.config.present_mode),
+                format!("{supported:?}"),
+                format!("{resolved:?}"),
+                s.config.desired_maximum_frame_latency,
+            )
+        } else {
+            let o = self.offscreen.as_ref().unwrap();
+            (
+                o.width,
+                o.height,
+                "offscreen-no-present".into(),
+                "none".into(),
+                "none".into(),
+                0,
+            )
+        };
+        let resident_bytes: u64 = self.columns.values().map(|g| g.vertex_buffer.size()).sum();
+        let resident_triangles: u64 = self
+            .columns
+            .values()
+            .map(|g| u64::from(g.index_count) / 3)
+            .sum();
+        format!(
+            "gpu_adapter={}\ngpu_backend={:?}\ngpu_device_type={:?}\n\
+             gpu_vendor_device={:04x}:{:04x}\ngpu_driver={}\ngpu_driver_info={}\n\
+             resolution_px={}x{}\nrender_distance_columns={}\npresent_mode_requested={}\n\
+             present_modes_supported={}\npresent_mode_resolved={}\nmax_frame_latency_requested={}\n\
+             resident_nonempty_columns={}\nresident_vertex_bytes={}\nresident_triangles={}\n",
+            single_line(&info.name),
+            info.backend,
+            info.device_type,
+            info.vendor,
+            info.device,
+            single_line(&info.driver),
+            single_line(&info.driver_info),
+            width,
+            height,
+            crate::streaming::render_distance(),
+            present,
+            modes,
+            resolved,
+            latency,
+            self.columns.len(),
+            resident_bytes,
+            resident_triangles,
+        )
+    }
+
     /// Uploads the arm's projection and pose for the frame about to be drawn.
     ///
     /// `projection` is [`crate::hand::hand_projection`], not the world camera's
@@ -674,6 +758,7 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         // wgpu 30 presents through the queue rather than `SurfaceTexture`.
         self.queue.present(frame);
+        self.presented = self.presented.wrapping_add(1);
         if self.drew_column {
             if let Some(started) = self.stream_start.take() {
                 log::info!("First visible column submitted/presented after {:.3} ms (display latency excluded)", started.elapsed().as_secs_f64() * 1000.0);
@@ -801,6 +886,7 @@ impl Renderer {
                 }),
         );
         self.visible_columns.sort_unstable_by(front_to_back);
+        self.last_draw = DrawStats::default();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world pass"),
@@ -847,6 +933,15 @@ impl Renderer {
                 pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
                 pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
+                self.last_draw.columns += 1;
+                self.last_draw.triangles += u64::from(geometry.index_count) / 3;
+                self.last_draw.vertex_bytes += geometry.vertex_buffer.size();
+                let stride = if geometry.origin_buffer.is_some() {
+                    8
+                } else {
+                    28
+                };
+                self.last_draw.vertices += geometry.vertex_buffer.size() / stride;
                 self.drew_column |= geometry.index_count > 0;
             }
         }
@@ -894,8 +989,13 @@ impl Renderer {
                     .map(|offscreen| (offscreen.width, offscreen.height))
             })
             .unwrap_or((1, 1));
-        self.hud
-            .prepare(&self.queue, self.fps, frame_width, frame_height);
+        self.hud.prepare(
+            &self.device,
+            &self.queue,
+            self.fps,
+            frame_width,
+            frame_height,
+        );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hud pass"),
@@ -916,6 +1016,24 @@ impl Renderer {
             self.hud.draw(&mut pass);
         }
     }
+}
+
+/// wgpu's documented Auto fallback, not an estimate of display refresh rate.
+fn resolve_present_mode(
+    requested: wgpu::PresentMode,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    let candidates: &[wgpu::PresentMode] = match requested {
+        AutoNoVsync => &[Immediate, Mailbox, Fifo],
+        AutoVsync => &[FifoRelaxed, Fifo],
+        _ => return requested,
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|p| supported.contains(p))
+        .unwrap_or(Fifo)
 }
 
 /// Builds the window-independent drawing state for one colour format.
@@ -1162,6 +1280,22 @@ mod tests {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn reported_present_mode_follows_wgpu_auto_fallbacks() {
+        use wgpu::PresentMode::*;
+        assert_eq!(
+            resolve_present_mode(AutoNoVsync, &[Fifo, Mailbox, Immediate]),
+            Immediate
+        );
+        assert_eq!(resolve_present_mode(AutoNoVsync, &[Fifo, Mailbox]), Mailbox);
+        assert_eq!(resolve_present_mode(AutoNoVsync, &[Fifo]), Fifo);
+        assert_eq!(
+            resolve_present_mode(AutoVsync, &[Fifo, FifoRelaxed]),
+            FifoRelaxed
+        );
+        assert_eq!(resolve_present_mode(Fifo, &[Immediate, Fifo]), Fifo);
+    }
 
     #[test]
     fn visible_columns_sort_near_to_far_with_deterministic_ties() {

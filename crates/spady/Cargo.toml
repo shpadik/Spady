@@ -14,11 +14,18 @@ bytemuck.workspace = true
 glam.workspace = true
 # Progress and error records; routed to logcat on Android by `src/logging.rs`.
 log = "0.4"
+# Tiny embedded bitmap glyphs for the benchmark's pasteable report; no font
+# service, texture atlas, platform font or network access is needed.
+font8x8 = "0.3"
 # The first-person arm is built in code from the vanilla player's boxes, and
 # only its skin is a file: a PNG embedded in the binary with `include_bytes!`
 # (see `src/hand`). Keeping the default features off avoids pulling in every
 # codec for the Android build.
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+# Only the generated-world native demo writes a temporary test database.
+bedrock-leveldb.workspace = true
 
 # Only the Android build has a logcat to write to, and only it needs JNI to
 # hide the system bars (see `src/immersive.rs`). `android-activity` already

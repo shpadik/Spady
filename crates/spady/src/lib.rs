@@ -8,6 +8,7 @@
 //! scan; the app uploads them over successive frames and evicts distant terrain.
 //! [`spawn_full_load`] retains the full-world API for screenshots/tools, not play.
 
+pub mod benchmark;
 pub mod hand;
 pub mod physics;
 pub mod player;
@@ -17,6 +18,7 @@ pub mod streaming;
 mod app;
 // Immersive mode is an Android-only concern, and the JNI code needs the
 // activity handle that only that entry point has.
+mod clipboard;
 #[cfg(target_os = "android")]
 mod immersive;
 mod logging;
@@ -257,7 +259,9 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     log::info!("World candidates: {candidates:?}");
     let world = spawn_load(candidates);
 
-    if let Err(error) = run(world, event_loop) {
+    let mut client = App::new(world);
+    client.set_android_app(app);
+    if let Err(error) = event_loop.run_app(&mut client) {
         log::error!("{error}");
     }
 }

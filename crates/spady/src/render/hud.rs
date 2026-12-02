@@ -64,9 +64,9 @@ const G: u8 = 1 << 6;
 /// A single coloured vertex, positioned directly in clip space.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct HudVertex {
-    position: [f32; 2],
-    color: [f32; 4],
+pub(super) struct HudVertex {
+    pub(super) position: [f32; 2],
+    pub(super) color: [f32; 4],
 }
 
 /// Which segments a character lights up.
@@ -98,6 +98,7 @@ pub(crate) struct Hud {
     buffer: wgpu::Buffer,
     vertices: Vec<HudVertex>,
     vertex_count: u32,
+    pub(super) panel: super::benchmark_ui::Panel,
 }
 
 impl Hud {
@@ -167,6 +168,7 @@ impl Hud {
             buffer,
             vertices: Vec::with_capacity(MAX_VERTICES),
             vertex_count: 0,
+            panel: super::benchmark_ui::Panel::default(),
         }
     }
 
@@ -176,7 +178,15 @@ impl Hud {
     /// what lets the crosshair be square even though clip space is not: a wide
     /// screen compresses `x`, so the same pixel side is a different clip-space
     /// width than height.
-    pub(crate) fn prepare(&mut self, queue: &wgpu::Queue, fps: f32, width: u32, height: u32) {
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fps: f32,
+        width: u32,
+        height: u32,
+    ) {
+        self.panel.prepare(device, queue, width, height);
         self.vertices.clear();
         // Added first so the crosshair is never the rectangle a full buffer
         // drops, and so it always sits under the readout.
@@ -198,6 +208,7 @@ impl Hud {
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
+        self.panel.draw(pass);
     }
 }
 
