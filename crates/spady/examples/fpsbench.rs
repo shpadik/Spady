@@ -3,6 +3,7 @@
 //! Counts are submitted geometry after column frustum culling, not fragments
 //! surviving GPU back-face/depth tests. CPU mesh timing excludes disk I/O.
 use glam::{Mat4, Vec3};
+use spady::benchmark::{phase_mean_p99, CPU_PHASE_NAMES};
 use spady::hand::HandAssets;
 use spady::render::{Renderer, WorldBounds};
 use spady::streaming::columns_in_radius;
@@ -118,4 +119,57 @@ fn main() {
         std::fs::write(&args[i + 1], &frame.unwrap().pixels).unwrap();
     }
     let _ = std::mem::size_of::<MeshVertex>();
+    if args.iter().any(|s| s == "--cpu") {
+        let mut renderer =
+            Renderer::new_headless(640, 360, &HandAssets::embedded()).expect("headless adapter");
+        println!("{}", renderer.benchmark_metadata());
+        let upload = Instant::now();
+        for (column, mesh) in &meshes {
+            renderer.set_column(*column, &mesh.vertices, &mesh.indices);
+        }
+        println!(
+            "initial_mesh_upload_ms={:.3}",
+            upload.elapsed().as_secs_f64() * 1000.0
+        );
+        let mut samples = Vec::with_capacity(600);
+        let mut submitted = [0_u64; 4];
+        for frame in 0..660 {
+            let start = Instant::now();
+            let yaw = (frame % 600) as f32 / 600.0 * std::f32::consts::TAU;
+            let direction = Vec3::new(yaw.sin(), -10_f32.to_radians().sin(), -yaw.cos());
+            renderer.set_view(
+                Mat4::perspective_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1, 240.0)
+                    * Mat4::look_at_rh(eye, eye + direction, Vec3::Y),
+            );
+            let update_streaming = start.elapsed().as_secs_f64() * 1000.0;
+            let mut cpu = renderer
+                .measure_headless_frame()
+                .expect("headless CPU frame");
+            cpu.update_streaming = update_streaming;
+            if frame >= 60 {
+                samples.push(cpu.values());
+                let draw = renderer.last_draw_stats();
+                for (sum, count) in submitted.iter_mut().zip([
+                    draw.columns,
+                    draw.triangles,
+                    draw.vertices,
+                    draw.vertex_bytes,
+                ]) {
+                    *sum += count;
+                }
+            }
+        }
+        println!("CPU_BENCH_V1 frames=600 warmup=60 resolution=640x360 render_distance=12 profile={} opt_level={}",env!("SPADY_BUILD_PROFILE"),env!("SPADY_BUILD_OPT_LEVEL"));
+        let total: Vec<_> = samples.iter().map(|p| p.iter().sum()).collect();
+        let (mean, p99) = phase_mean_p99(&total);
+        println!("cpu_frame_ms_mean={mean:.6} cpu_frame_ms_p99={p99:.6}");
+        for (i, name) in CPU_PHASE_NAMES.iter().enumerate() {
+            let values: Vec<_> = samples.iter().map(|p| p[i]).collect();
+            let (mean, p99) = phase_mean_p99(&values);
+            println!("cpu_{name}_ms_mean={mean:.6} cpu_{name}_ms_p99={p99:.6}");
+        }
+        println!("submitted_columns_mean={:.3} submitted_triangles_mean={:.3} submitted_vertices_mean={:.3} submitted_vertex_bytes_mean={:.3}",
+            submitted[0] as f64/600.0,submitted[1] as f64/600.0,submitted[2] as f64/600.0,submitted[3] as f64/600.0);
+        println!("scope=CPU camera/uniform + encode + submit; GPU wait excluded; no surface/acquire/present/readback; no per-frame streaming/uploads; NOT phone FPS");
+    }
 }

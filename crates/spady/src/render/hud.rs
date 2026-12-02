@@ -98,6 +98,8 @@ pub(crate) struct Hud {
     buffer: wgpu::Buffer,
     vertices: Vec<HudVertex>,
     vertex_count: u32,
+    last_readout: Option<(u32, u32, u32)>,
+    readout_text: String,
     pub(super) panel: super::benchmark_ui::Panel,
 }
 
@@ -168,6 +170,8 @@ impl Hud {
             buffer,
             vertices: Vec::with_capacity(MAX_VERTICES),
             vertex_count: 0,
+            last_readout: None,
+            readout_text: String::with_capacity(9),
             panel: super::benchmark_ui::Panel::default(),
         }
     }
@@ -187,12 +191,19 @@ impl Hud {
         height: u32,
     ) {
         self.panel.prepare(device, queue, width, height);
+        let key = readout_key(fps, width, height);
+        if self.last_readout == Some(key) {
+            return;
+        }
+        self.last_readout = Some(key);
         self.vertices.clear();
         // Added first so the crosshair is never the rectangle a full buffer
         // drops, and so it always sits under the readout.
         push_crosshair(width, height, &mut self.vertices);
-        let text = format!("{} FPS", fps.round().clamp(0.0, 9999.0) as u32);
-        layout_text(&text, &mut self.vertices);
+        use std::fmt::Write;
+        self.readout_text.clear();
+        write!(&mut self.readout_text, "{} FPS", key.0).expect("String formatting cannot fail");
+        layout_text(&self.readout_text, &mut self.vertices);
 
         if !self.vertices.is_empty() {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.vertices));
@@ -209,6 +220,23 @@ impl Hud {
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
         self.panel.draw(pass);
+    }
+}
+
+fn readout_key(fps: f32, width: u32, height: u32) -> (u32, u32, u32) {
+    (fps.round().clamp(0.0, 9999.0) as u32, width, height)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn cache_tracks_displayed_digits_and_both_size_axes() {
+        assert_eq!(readout_key(300.1, 640, 360), readout_key(300.4, 640, 360));
+        assert_ne!(readout_key(300.4, 640, 360), readout_key(300.6, 640, 360));
+        assert_ne!(readout_key(300.4, 640, 360), readout_key(300.4, 640, 361));
+        assert_ne!(readout_key(300.4, 640, 360), readout_key(300.4, 641, 360));
+        assert_eq!(readout_key(10000.0, 640, 360).0, 9999);
     }
 }
 

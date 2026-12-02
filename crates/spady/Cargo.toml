@@ -78,6 +78,13 @@ theme = "@style/SpadyTheme"
 path = "android-keystore/debug.keystore"
 keystore_password = "android"
 
+# Optimized APKs must keep the existing certificate to install as updates.
+# This publicly committed debug key is compatibility signing, not a production
+# secret. The Rust profile is release even though the certificate is a debug key.
+[package.metadata.android.signing.release]
+path = "android-keystore/debug.keystore"
+keystore_password = "android"
+
 # The SDK versions belong in a nested `sdk` table; cargo-apk falls back to
 # target SDK 30 when they are placed at the root.
 [package.metadata.android.sdk]

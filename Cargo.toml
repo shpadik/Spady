@@ -2,6 +2,16 @@
 members = ["crates/spady", "crates/spady-world"]
 resolver = "2"
 
+# Shipping an opt-level 0 APK makes visibility, wgpu validation and command
+# encoding needlessly expensive on the phone. Keep local dev builds quick, but
+# make the installable release use the same optimization across all crates.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "debuginfo"
+
 [workspace.package]
 # The Android APK's versionName, and the upper bits of its versionCode (see
 # `crates/spady/Cargo.toml`): bump this for every build that should install as
