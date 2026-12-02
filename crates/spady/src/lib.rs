@@ -14,6 +14,7 @@ pub mod physics;
 pub mod player;
 pub mod render;
 pub mod streaming;
+pub mod sweep;
 
 mod app;
 // Immersive mode is an Android-only concern, and the JNI code needs the

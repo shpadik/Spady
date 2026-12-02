@@ -67,6 +67,54 @@ pub(crate) fn device() -> String {
     )
 }
 
+/// Android's public severity snapshot (API 29+), no permissions/listeners.
+/// Not a temperature, GPU clock, or proof that thermal throttling occurred.
+#[cfg(target_os = "android")]
+pub(crate) fn thermal_status(app: &winit::platform::android::activity::AndroidApp) -> String {
+    use jni::objects::JObject;
+    use jni::{jni_sig, jni_str, JValue, JavaVM};
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<String> {
+        let result = (|| -> jni::errors::Result<String> {
+            let sdk = env
+                .get_static_field(
+                    jni_str!("android/os/Build$VERSION"),
+                    jni_str!("SDK_INT"),
+                    jni_sig!("I"),
+                )?
+                .i()?;
+            if sdk < 29 {
+                return Ok("unsupported_api_below_29".into());
+            }
+            let activity =
+                unsafe { JObject::from_raw(env, app.activity_as_ptr() as jni::sys::jobject) };
+            let name = env.new_string("power")?;
+            let power = env
+                .call_method(
+                    &activity,
+                    jni_str!("getSystemService"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[JValue::Object(&name)],
+                )?
+                .l()?;
+            let severity = env
+                .call_method(
+                    &power,
+                    jni_str!("getCurrentThermalStatus"),
+                    jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
+            Ok(severity.to_string())
+        })();
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        result
+    })
+    .unwrap_or_else(|_| "unavailable".into())
+}
+
 #[cfg(target_os = "android")]
 pub(crate) fn device(app: &winit::platform::android::activity::AndroidApp) -> String {
     use jni::{jni_sig, jni_str, JavaVM};

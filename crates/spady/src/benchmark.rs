@@ -23,26 +23,43 @@ pub struct CpuPhases {
     pub encode: f64,
     pub surface_acquire: f64,
     pub submit_present: f64,
+    pub gpu_readback: f64,
+    /// Encode subphases: subsets, never add these to the total encode field.
+    pub encode_world: f64,
+    pub encode_arm: f64,
+    pub encode_hud: f64,
+    pub encode_finish: f64,
 }
 
 impl CpuPhases {
-    pub fn values(self) -> [f64; 5] {
+    pub fn values(self) -> [f64; CPU_PHASE_COUNT] {
         [
             self.update_streaming,
             self.mesh_upload,
             self.encode,
             self.surface_acquire,
             self.submit_present,
+            self.gpu_readback,
+            self.encode_world,
+            self.encode_arm,
+            self.encode_hud,
+            self.encode_finish,
         ]
     }
 }
 
-pub const CPU_PHASE_NAMES: [&str; 5] = [
+pub const CPU_PHASE_COUNT: usize = 10;
+pub const CPU_PHASE_NAMES: [&str; CPU_PHASE_COUNT] = [
     "update_streaming",
     "mesh_upload",
     "encode",
     "surface_acquire",
     "submit_present",
+    "gpu_readback",
+    "encode_world",
+    "encode_arm",
+    "encode_hud",
+    "encode_finish",
 ];
 
 /// Phase statistics allow true zero work (unlike present intervals).
@@ -64,6 +81,7 @@ pub struct DrawStats {
     pub triangles: u64,
     pub vertices: u64,
     pub vertex_bytes: u64,
+    pub draw_calls: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +91,8 @@ pub enum Phase {
     Settling,
     Warmup,
     Measuring,
+    Draining,
+    Pausing,
     Finished,
 }
 
@@ -86,10 +106,12 @@ pub struct Benchmark {
     quiet_since: Option<Instant>,
     last_present: Option<Instant>,
     samples: Vec<f64>,
-    cpu_samples: Vec<[f64; 5]>,
-    totals: [u128; 4],
-    minimum: [u64; 4],
-    maximum: [u64; 4],
+    cpu_samples: Vec<[f64; CPU_PHASE_COUNT]>,
+    warmup_seconds: f64,
+    test_seconds: f64,
+    totals: [u128; 5],
+    minimum: [u64; 5],
+    maximum: [u64; 5],
     metadata: String,
 }
 
@@ -104,9 +126,11 @@ impl Default for Benchmark {
             last_present: None,
             samples: Vec::new(),
             cpu_samples: Vec::new(),
-            totals: [0; 4],
-            minimum: [u64::MAX; 4],
-            maximum: [0; 4],
+            warmup_seconds: WARMUP_SECONDS,
+            test_seconds: TEST_SECONDS,
+            totals: [0; 5],
+            minimum: [u64::MAX; 5],
+            maximum: [0; 5],
             metadata: String::new(),
         }
     }
@@ -116,7 +140,7 @@ impl Benchmark {
     pub fn active(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Settling | Phase::Warmup | Phase::Measuring
+            Phase::Settling | Phase::Warmup | Phase::Measuring | Phase::Draining | Phase::Pausing
         )
     }
 
@@ -130,6 +154,13 @@ impl Benchmark {
             cpu_samples: Vec::with_capacity(60_000),
             ..Self::default()
         };
+    }
+
+    /// SWEEP uses the same camera path and statistics over shorter trials.
+    pub fn set_durations(&mut self, warmup: f64, measure: f64) {
+        assert!(warmup.is_finite() && warmup > 0.0 && measure.is_finite() && measure > 0.0);
+        self.warmup_seconds = warmup;
+        self.test_seconds = measure;
     }
 
     /// Called before drawing. Any work arriving after settlement invalidates
@@ -161,7 +192,7 @@ impl Benchmark {
             Phase::Warmup | Phase::Measuring if !settled => {
                 self.abort("streaming_changed_during_run");
             }
-            Phase::Warmup if elapsed >= WARMUP_SECONDS => {
+            Phase::Warmup if elapsed >= self.warmup_seconds => {
                 self.phase = Phase::Measuring;
                 self.started = now;
                 self.last_present = None;
@@ -179,8 +210,8 @@ impl Benchmark {
     /// repeats it over thirty seconds. It never crosses a streaming boundary.
     pub fn camera(&self, now: Instant) -> (Vec3, f32, f32) {
         let duration = match self.phase {
-            Phase::Warmup => WARMUP_SECONDS,
-            Phase::Measuring => TEST_SECONDS,
+            Phase::Warmup => self.warmup_seconds,
+            Phase::Measuring => self.test_seconds,
             _ => return (self.anchor, 0.0, -10_f32.to_radians()),
         };
         let fraction = (now.duration_since(self.started).as_secs_f64() / duration).min(1.0);
@@ -197,12 +228,14 @@ impl Benchmark {
             Phase::Settling => "WAITING FOR TERRAIN\n2s quiet required; 180s timeout".into(),
             Phase::Warmup => format!(
                 "WARMUP {}s\nFixed spawn panorama",
-                (WARMUP_SECONDS - elapsed).max(0.0).ceil()
+                (self.warmup_seconds - elapsed).max(0.0).ceil()
             ),
             Phase::Measuring => format!(
                 "MEASURING {}s\nKeep Spady foreground",
-                (TEST_SECONDS - elapsed).max(0.0).ceil()
+                (self.test_seconds - elapsed).max(0.0).ceil()
             ),
+            Phase::Draining => "READING GPU RESULTS\nNo blocking GPU wait".into(),
+            Phase::Pausing => "SWEEP PAUSE\nBrief idle; not thermal reset".into(),
             _ => String::new(),
         }
     }
@@ -211,8 +244,8 @@ impl Benchmark {
     /// Formatting strings every present is avoidable benchmark overhead.
     pub fn status_key(&self, now: Instant) -> (Phase, u32) {
         let seconds = match self.phase {
-            Phase::Warmup => WARMUP_SECONDS,
-            Phase::Measuring => TEST_SECONDS,
+            Phase::Warmup => self.warmup_seconds,
+            Phase::Measuring => self.test_seconds,
             _ => 0.0,
         };
         (
@@ -255,13 +288,14 @@ impl Benchmark {
             drawn.triangles,
             drawn.vertices,
             drawn.vertex_bytes,
+            drawn.draw_calls,
         ];
         for (i, count) in counts.into_iter().enumerate() {
             self.totals[i] += u128::from(count);
             self.minimum[i] = self.minimum[i].min(count);
             self.maximum[i] = self.maximum[i].max(count);
         }
-        if now.duration_since(self.started).as_secs_f64() >= TEST_SECONDS {
+        if now.duration_since(self.started).as_secs_f64() >= self.test_seconds {
             self.finish();
         }
     }
@@ -279,7 +313,7 @@ impl Benchmark {
     fn finish(&mut self) {
         let stats = FrameStats::from_samples(&self.samples).expect("at least one interval");
         let mut text = format!(
-            "SPADY_BENCHMARK_V1\nstatus=complete\nprotocol=spawn-panorama-v1\n\
+            "SPADY_BENCHMARK_V1\nstatus=complete\nprotocol={protocol}\n\
              fps_average={:.3}\nfps_1pct_low={:.3}\nfps_0_1pct_low={:.3}\n\
              frame_ms_median={:.3}\nframe_ms_p95={:.3}\nframe_ms_p99={:.3}\n\
              frame_ms_min={:.3}\nframe_ms_max={:.3}\n\
@@ -295,10 +329,22 @@ impl Benchmark {
             stats.seconds,
             self.samples.len(),
             self.metadata,
+            protocol = if self.warmup_seconds == WARMUP_SECONDS && self.test_seconds == TEST_SECONDS
+            {
+                "spawn-panorama-v1"
+            } else {
+                "spawn-panorama-short-v1"
+            },
         );
-        for (i, name) in ["columns", "triangles", "vertices", "vertex_bytes"]
-            .into_iter()
-            .enumerate()
+        for (i, name) in [
+            "columns",
+            "triangles",
+            "vertices",
+            "vertex_bytes",
+            "draw_calls",
+        ]
+        .into_iter()
+        .enumerate()
         {
             text.push_str(&format!(
                 "submitted_{name}_mean_min_max={:.3},{},{}\n",
@@ -307,7 +353,14 @@ impl Benchmark {
                 self.maximum[i],
             ));
         }
-        text.push_str("cpu_phase_schema=1\ncpu_phase_unit=ms\n");
+        text.push_str("cpu_phase_schema=2\ncpu_phase_unit=ms\n");
+        let cpu_work: Vec<_> = self
+            .cpu_samples
+            .iter()
+            .map(|p| p[0] + p[1] + p[2] + p[3] + p[5])
+            .collect();
+        let (mean, p99) = phase_mean_p99(&cpu_work);
+        text.push_str(&format!("cpu_total_ms_mean={mean:.6}\ncpu_total_ms_p99={p99:.6}\ncpu_total_scope=update+upload+encode+acquire+query_readback; excludes submit_present and encode subsets\n"));
         for (index, name) in CPU_PHASE_NAMES.iter().enumerate() {
             let samples: Vec<_> = self.cpu_samples.iter().map(|p| p[index]).collect();
             let (mean, p99) = phase_mean_p99(&samples);
@@ -322,17 +375,22 @@ impl Benchmark {
              cpu_submit_scope=queue submit + present; may block in driver\n\
              cpu_unattributed=event-loop/OS scheduling and bookkeeping; not GPU time\n",
         );
+        text.push_str("cpu_encode_subphases=subsets of encode; do not add to total\n");
         text.push_str(
             "path=anchor fixed; yaw 0..360deg; pitch -10deg\n\
-             settle_quiet_s=2\nwarmup_s=5\ntarget_measure_s=30\n\
+             settle_quiet_s=2\n\
              timing=CPU wall clock between successful presents\n\
              lows=1000 / mean slowest ceil(N*pct) frame ms\n\
              percentiles=nearest rank; median=middle pair mean\n\
              workload=world before GPU culling; excludes arm/HUD\n\
-             includes=arm + HUD; uncapped raw intervals; no trimming\n\
-             caveat=not GPU timestamps or physical display FPS\n\
+             includes=arm + HUD; raw intervals; no trimming; cap recorded in settings\n\
+             caveat=frame stats are CPU present intervals, not physical display FPS; GPU timings separate\n\
              compare=same map/device/settings; cool phone; repeat 3x\n",
         );
+        text.push_str(&format!(
+            "warmup_s={}\ntarget_measure_s={}\n",
+            self.warmup_seconds, self.test_seconds
+        ));
         self.result = Some(text);
         self.phase = Phase::Finished;
     }
@@ -401,6 +459,36 @@ mod tests {
     use std::time::Duration;
     fn at(start: Instant, seconds: f64) -> Instant {
         start + Duration::from_secs_f64(seconds)
+    }
+    #[test]
+    fn short_trials_label_protocol_and_do_not_double_count_encode_subsets() {
+        let t = Instant::now();
+        let mut b = Benchmark::default();
+        b.start(t, Vec3::ZERO);
+        b.set_durations(2.0, 15.0);
+        b.tick(t, true, false);
+        b.tick(at(t, 2.0), true, false);
+        b.tick(at(t, 4.0), true, false);
+        let cpu = CpuPhases {
+            encode: 3.0,
+            submit_present: 20.0,
+            gpu_readback: 1.0,
+            encode_world: 2.0,
+            ..CpuPhases::default()
+        };
+        for i in 0..=1500 {
+            b.presented_with_cpu(at(t, 4.0 + i as f64 / 100.0), DrawStats::default(), cpu);
+        }
+        let report = b.result.as_ref().unwrap();
+        assert!(report.contains("protocol=spawn-panorama-short-v1\n"));
+        assert!(report.contains("target_measure_s=15\n"));
+        assert!(report.contains("cpu_total_ms_mean=4.000000\n"));
+        for phase in [Phase::Pausing, Phase::Draining] {
+            b.phase = phase;
+            assert!(b.active());
+            b.abort("cancelled_by_user");
+            assert!(b.result.as_ref().unwrap().contains("status=invalid"));
+        }
     }
     #[test]
     fn running_overlay_cache_changes_only_at_phase_or_countdown_boundaries() {
@@ -556,6 +644,7 @@ mod tests {
                 triangles: 12,
                 vertices: 24,
                 vertex_bytes: 192,
+                draw_calls: 2,
             };
             for i in 0..=3000 {
                 b.presented(at(t, 7.0 + i as f64 / 100.0), drawn);
