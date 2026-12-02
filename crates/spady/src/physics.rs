@@ -39,7 +39,7 @@
 //! the first step. Applying gravity first would cut the peak from 1.25 blocks to
 //! 0.83, which is the difference between clearing a one-block step and not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use glam::{Vec2, Vec3};
@@ -129,12 +129,63 @@ pub fn is_solid_block(id: u16) -> bool {
 /// sparse world costs only what its solid geometry costs.
 #[derive(Debug, Default, Clone)]
 pub struct Collision {
+    /// None for static tools; streaming collision treats unknown terrain as a barrier.
+    loaded_columns: Option<HashSet<(i32, i32)>>,
     /// Keyed by `(chunk x, subchunk y, chunk z)`, each holding 4096 bits in
     /// Bedrock's XZY order (`index = x * 256 + z * 16 + y`).
     subchunks: HashMap<(i32, i32, i32), Box<[u64; SUBCHUNK_WORDS]>>,
 }
 
 impl Collision {
+    /// Starts a collision map in which no terrain has arrived yet.
+    #[must_use]
+    pub fn streaming() -> Self {
+        Self {
+            loaded_columns: Some(HashSet::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Atomically replaces a column's collision bits, including empty columns.
+    /// Workers build these bits off-thread; the event loop only moves ownership.
+    pub fn insert_column(&mut self, column: (i32, i32), mut collision: Self) {
+        self.remove_column(column);
+        self.subchunks.extend(collision.subchunks.drain());
+        if let Some(loaded) = &mut self.loaded_columns {
+            loaded.insert(column);
+        }
+    }
+
+    /// Removes one column, releasing its bitsets and its loaded marker.
+    pub fn remove_column(&mut self, column: (i32, i32)) {
+        self.subchunks.retain(|&(x, _, z), _| (x, z) != column);
+        if let Some(loaded) = &mut self.loaded_columns {
+            loaded.remove(&column);
+        }
+    }
+
+    /// Whether physics may use this column. Static tool/test maps are complete.
+    #[must_use]
+    pub fn column_loaded(&self, column: (i32, i32)) -> bool {
+        self.loaded_columns
+            .as_ref()
+            .is_none_or(|loaded| loaded.contains(&column))
+    }
+
+    /// Requires all columns under the body's footprint, not just its centre,
+    /// preventing a body straddling the streaming frontier from falling through.
+    fn footprint_loaded(&self, feet: Vec3) -> bool {
+        let half = PLAYER_WIDTH * 0.5;
+        [feet.x - half, feet.x + half].into_iter().all(|x| {
+            [feet.z - half, feet.z + half].into_iter().all(|z| {
+                self.column_loaded((
+                    (x.floor() as i32).div_euclid(16),
+                    (z.floor() as i32).div_euclid(16),
+                ))
+            })
+        })
+    }
+
     /// Builds the collision grid from every subchunk of `world`.
     ///
     /// Only the first storage layer of each subchunk is read: that is the layer
@@ -170,7 +221,7 @@ impl Collision {
             }
         }
 
-        log::info!(
+        log::debug!(
             "Collision grid: {} subchunks, {} solid blocks in {} ms",
             collision.subchunks.len(),
             solid_blocks,
@@ -199,11 +250,13 @@ impl Collision {
 
     /// Whether the block at `(x, y, z)` blocks movement.
     ///
-    /// Blocks outside every loaded subchunk are not solid, so walking off the
-    /// edge of the loaded world lets the player fall rather than bumping into an
-    /// invisible wall.
+    /// Unknown streaming columns are solid barriers. Known empty columns and
+    /// missing subchunks within a loaded column are air. Static maps are complete.
     #[must_use]
     pub fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        if !self.column_loaded((x.div_euclid(16), z.div_euclid(16))) {
+            return true;
+        }
         let key = (
             x.div_euclid(BLOCK_EXTENT as i32),
             y.div_euclid(BLOCK_EXTENT as i32),
@@ -356,6 +409,10 @@ impl Body {
         sprinting: bool,
         collision: &Collision,
     ) {
+        if !collision.footprint_loaded(self.feet) {
+            self.velocity = Vec3::ZERO;
+            return;
+        }
         let input = if input.length() > 1.0 {
             input.normalize()
         } else {
@@ -549,6 +606,68 @@ mod tests {
         for _ in 0..count {
             body.tick(camera, input, false, false, collision);
         }
+    }
+
+    #[test]
+    fn collision_columns_can_be_inserted_replaced_and_removed() {
+        let mut collision = Collision::streaming();
+        let mut column = Collision::default();
+        column.insert_solid(-1, 63, 0);
+        assert!(!collision.column_loaded((-1, 0)));
+        collision.insert_column((-1, 0), column);
+        assert!(collision.column_loaded((-1, 0)));
+        assert!(collision.is_solid(-1, 63, 0));
+        collision.insert_column((-1, 0), Collision::default());
+        assert!(!collision.is_solid(-1, 63, 0));
+        collision.remove_column((-1, 0));
+        assert!(!collision.column_loaded((-1, 0)));
+        assert_eq!(collision.subchunk_count(), 0);
+        // Unknown space is a barrier; known empty space is genuinely air.
+        assert!(collision.is_solid(-1, 63, 0));
+    }
+
+    #[test]
+    fn physics_freezes_until_the_entire_footprint_is_loaded() {
+        let mut collision = Collision::streaming();
+        let mut body = Body::new(Vec3::new(15.9, 80.0, 8.0));
+        let player = Player::new(body.eye_position());
+        let original = body.feet;
+        body.velocity = Vec3::new(1.0, -2.0, 0.0);
+        for _ in 0..10 {
+            body.tick(&player, Vec2::Y, true, true, &collision);
+        }
+        assert_eq!(body.feet, original);
+        assert_eq!(body.velocity, Vec3::ZERO);
+        collision.insert_column((0, 0), Collision::default());
+        body.tick(&player, Vec2::Y, false, false, &collision);
+        assert_eq!(
+            body.feet, original,
+            "the adjacent footprint column is still missing"
+        );
+        collision.insert_column((1, 0), Collision::default());
+        for _ in 0..4 {
+            body.tick(&player, Vec2::ZERO, false, false, &collision);
+        }
+        assert!(body.feet.y < original.y, "known air resumes gravity");
+    }
+
+    #[test]
+    fn the_player_cannot_walk_into_an_unloaded_column() {
+        let mut collision = Collision::streaming();
+        let mut floor = Collision::default();
+        for x in 0..16 {
+            for z in 0..16 {
+                floor.insert_solid(x, 63, z);
+            }
+        }
+        collision.insert_column((0, 0), floor);
+        let mut body = Body::new(Vec3::new(15.0, 64.0, 8.0));
+        let player = Player::new(body.eye_position());
+        for _ in 0..100 {
+            body.tick(&player, Vec2::X, false, true, &collision);
+        }
+        assert!(body.feet.x <= 16.0 - PLAYER_WIDTH * 0.5 + EPSILON);
+        assert_eq!(body.feet.y, 64.0);
     }
 
     #[test]
