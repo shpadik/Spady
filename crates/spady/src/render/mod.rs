@@ -24,8 +24,9 @@
 //! # The first-person hand
 //!
 //! After the world, a second pass clears the depth buffer and draws the arm from
-//! [`crate::hand`] over everything else, with depth writes disabled. Clearing
-//! depth is what keeps the hand in front of a wall the player is touching, and
+//! [`crate::hand`] over everything else; the arm writes depth within that pass
+//! so its own faces sort. Clearing depth is what keeps the hand in front of a
+//! wall the player is touching, and
 //! drawing it in its own pass means it shares no transform or projection with
 //! the world.
 //!
