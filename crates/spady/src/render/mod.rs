@@ -895,11 +895,11 @@ impl Renderer {
     }
 
     /// Replaces the game UI's triangles. Only call when they changed: the
-    /// upload is skipped on every other frame.
-    pub fn set_ui(&mut self, vertices: &[crate::ui::UiVertex]) {
-        self.hud
-            .ui
-            .set_vertices(&self.device, &self.queue, vertices);
+    /// upload is skipped on every other frame. The game UI brings its own
+    /// crosshair, so the plain one is dropped from then on.
+    pub fn set_ui(&mut self, mesh: &crate::ui::UiMesh) {
+        self.hud.crosshair = false;
+        self.hud.ui.set_vertices(&self.device, &self.queue, mesh);
     }
 
     /// Puts a block in the first-person hand, or empties it.

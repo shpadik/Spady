@@ -78,12 +78,15 @@ pub struct Controls {
     pub back: Held,
     pub left: Held,
     pub right: Held,
+    /// The joystick's deflection as `(forward, strafe)`, each -1..=1.
+    pub stick: (f32, f32),
     /// Diagonal D-pad buttons: forward and a side at once.
     pub forward_left_touch: bool,
     pub forward_right_touch: bool,
     pub jump: Held,
     pub sprint_key: bool,
-    /// Double-tapping forward on the D-pad sprints until the finger lifts.
+    /// Double-tapping forward on the D-pad, or the sprint button, sprints
+    /// until the player stops moving.
     pub sprint_touch: bool,
     /// Keyboard sneak is held, touch sneak is a toggle.
     pub sneak_key: bool,
@@ -133,6 +136,7 @@ impl Controls {
         ] {
             held.touch = false;
         }
+        self.stick = (0.0, 0.0);
         self.forward_left_touch = false;
         self.forward_right_touch = false;
         self.sprint_touch = false;
@@ -154,6 +158,8 @@ impl Controls {
             forward = forward.max(1.0);
             strafe += axis(self.forward_right_touch, self.forward_left_touch);
         }
+        forward += self.stick.0;
+        strafe += self.stick.1;
         (forward.clamp(-1.0, 1.0), strafe.clamp(-1.0, 1.0))
     }
 
@@ -219,6 +225,23 @@ mod tests {
         controls.set_held(Action::Jump, true, true);
         assert!(controls.take_jump());
         assert!(controls.take_jump(), "held jump keeps jumping");
+    }
+
+    #[test]
+    fn the_joystick_moves_by_how_far_it_is_pushed() {
+        let mut controls = Controls {
+            stick: (0.5, -0.25),
+            ..Controls::default()
+        };
+        assert_eq!(controls.movement(), (0.5, -0.25));
+        controls.set_held(Action::Forward, true, true);
+        assert_eq!(
+            controls.movement(),
+            (1.0, -0.25),
+            "keys and stick add up, clamped"
+        );
+        controls.release_touch_movement();
+        assert_eq!(controls.movement(), (1.0, 0.0));
     }
 
     #[test]

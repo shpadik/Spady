@@ -15,10 +15,12 @@
 //! Touch and keyboard/mouse both go through [`crate::ui`]'s action layer and
 //! feed the same [`Body`]:
 //!
-//! * Bedrock's touch HUD: a D-pad (forward/back/left/right, forward diagonals
-//!   while forward is held, double-tap forward to sprint, centre toggles
-//!   sneak), jump on the right, pause at the top and a hotbar whose `...`
-//!   cell opens the inventory;
+//! * Bedrock's touch HUD: a joystick bottom-left with jump, sneak, sprint,
+//!   attack and use buttons on the right (or, chosen in Settings, the D-pad:
+//!   forward/back/left/right, forward diagonals while forward is held,
+//!   double-tap forward to sprint, centre toggles sneak), the menu button at
+//!   the top and a hotbar whose `...` cell opens the Classic or Pocket
+//!   inventory;
 //! * a touch anywhere else looks around, and a quick tap there swings the arm;
 //! * on the desktop, `WASD` moves, `Space` jumps, `Shift` sneaks, `Ctrl`
 //!   sprints, `1`-`9` and the wheel pick a hotbar slot, `E` opens the
@@ -864,6 +866,7 @@ impl App {
             Request::StartBenchmark => self.start_benchmark(),
             Request::StartSweep => self.start_sweep(),
             Request::Quit => event_loop.exit(),
+            Request::Attack | Request::Use => self.attack_requested = true,
         }
     }
 
@@ -1090,6 +1093,15 @@ impl ApplicationHandler for App {
                 } else if pressed && escape && self.benchmark.result.is_some() {
                     self.benchmark = Benchmark::default();
                     self.clear_input();
+                } else if pressed && self.ui.wants_text() && !escape {
+                    // The creative search field has focus: keys type.
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
+                        self.ui.backspace();
+                    } else if event.physical_key == PhysicalKey::Code(KeyCode::Enter) {
+                        self.ui.finish_text();
+                    } else if let Some(text) = &event.text {
+                        self.ui.type_text(text);
+                    }
                 } else if let Some(request) = self.key(event.physical_key, pressed, event.repeat) {
                     self.request(request, event_loop);
                 }

@@ -116,6 +116,13 @@ impl TextureData {
     }
 }
 
+/// The embedded player skin the hand is painted with; the inventory's player
+/// preview draws the same one.
+#[must_use]
+pub fn embedded_skin() -> TextureData {
+    TextureData::embedded()
+}
+
 /// Everything the hand needs, built once before the window exists.
 #[derive(Clone, Debug)]
 pub struct HandAssets {

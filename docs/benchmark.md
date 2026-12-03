@@ -1,6 +1,6 @@
 # In-game FPS test
 
-Open the pause menu (the **II** button at the top of the screen, or **Esc**)
+Open the pause menu (the menu button, the rightmost of the four at the top of the screen, or **Esc**)
 and tap **FPS Test** once the spawn column is ready (desktop: click, or press
 **B** in game); **Settings Sweep** is next to it. Keep Spady foreground and leave the phone alone.
 The panel shows preparation, warmup and measurement. Tap the running panel

@@ -98,7 +98,9 @@ pub(crate) struct Hud {
     buffer: wgpu::Buffer,
     vertices: Vec<HudVertex>,
     vertex_count: u32,
-    last_readout: Option<(u32, u32, u32)>,
+    last_readout: Option<(u32, u32, u32, bool)>,
+    /// Off once the game UI draws its own Bedrock crosshair.
+    pub(super) crosshair: bool,
     readout_text: String,
     pub(super) panel: super::benchmark_ui::Panel,
     /// The game UI (touch controls, hotbar, screens), between the crosshair
@@ -174,6 +176,7 @@ impl Hud {
             vertices: Vec::with_capacity(MAX_VERTICES),
             vertex_count: 0,
             last_readout: None,
+            crosshair: true,
             readout_text: String::with_capacity(9),
             panel: super::benchmark_ui::Panel::default(),
             ui: super::ui::UiPass::new(device, format),
@@ -196,14 +199,17 @@ impl Hud {
     ) {
         self.panel.prepare(device, queue, width, height);
         let key = readout_key(fps, width, height);
-        if self.last_readout == Some(key) {
+        let cache = (key.0, key.1, key.2, self.crosshair);
+        if self.last_readout == Some(cache) {
             return;
         }
-        self.last_readout = Some(key);
+        self.last_readout = Some(cache);
         self.vertices.clear();
         // Added first so the crosshair is never the rectangle a full buffer
         // drops, and so it always sits under the readout.
-        push_crosshair(width, height, &mut self.vertices);
+        if self.crosshair {
+            push_crosshair(width, height, &mut self.vertices);
+        }
         use std::fmt::Write;
         self.readout_text.clear();
         write!(&mut self.readout_text, "{} FPS", key.0).expect("String formatting cannot fail");
