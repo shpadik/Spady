@@ -772,7 +772,6 @@ impl Renderer {
         // Release the old token first so remeshing can reuse its bounded space.
         self.remove_column(column);
         if indices.is_empty() {
-            self.remove_column(column);
             return;
         }
         let packed: Option<Vec<_>> = vertices
@@ -861,7 +860,8 @@ impl Renderer {
         self.columns.insert(column, geometry);
     }
 
-    /// Frees both GPU buffers when a column leaves the hysteresis radius.
+    /// Returns pooled storage (or drops private buffers) when a column leaves
+    /// the hysteresis radius. Previous frame commands are already submitted.
     pub fn remove_column(&mut self, column: (i32, i32)) {
         if let Some(g) = self.columns.remove(&column) {
             if let (Some(arena), Some(allocation)) = (&mut self.vertex_arena, g.allocation) {

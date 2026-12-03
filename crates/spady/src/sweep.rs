@@ -206,13 +206,13 @@ impl SweepReport {
         };
         let mut protocol = String::from(
             "measure_s=15\nwarmup_s=2\ninter_trial_pause_s=2\n\
-             pause_note=brief gap only; preceding trial cap/settings retained; no cooldown or clock reset\n\
-             reset_protocol=equal surface resource reset before EVERY trial; caller enforced; shared device/world; NOT a fresh process or power reset\n\
-             thermal_note=snapshots cannot exclude clock, temperature or scheduling drift\n\
-             metrics=table FPS avg/1%/0.1%; timing pairs ms mean/p99; n/a=unavailable\n\
-             frame_mean=1000/fps_average; frame p99 is measured, not derived from lows\n\
-             cpu_scope=total excludes submit_present; encode_finish is an encode subset; do not add p99s\n\
-             gpu_note=pass timestamps exclude queue wait/present/compositor; partial sampling may bias tails\n\
+             pause_note=prior settings retained; NOT cooldown/clock reset\n\
+             reset_protocol=surface/targets/query ring recreated EVERY trial; device/world retained; NOT a fresh process/power reset\n\
+             thermal_note=snapshots cannot exclude clock/temperature/scheduling drift\n\
+             metrics=FPS avg/1%/0.1%; ms mean/p99; n/a=unavailable\n\
+             frame_mean=1000/fps_average; frame p99 measured\n\
+             cpu_scope=total excludes submit_present; encode_finish within encode; p99s not additive\n\
+             gpu_note=excludes queue wait/present/compositor; partial samples may bias tails\n\
              defaults=unchanged; changes require approval\n"
         );
         let _ = writeln!(
@@ -225,7 +225,8 @@ impl SweepReport {
                 .join(",")
         );
         let _ = writeln!(protocol, "drift_rule=abs(100*(after/before-1)); warn when avg>{AVG_DRIFT_PERCENT}% OR 1%low>{LOW_DRIFT_PERCENT}%; heuristic only");
-        protocol.push_str("comparison=no pooled FPS; inspect both controls; drift/invalid/missing controls make variant comparisons inconclusive\n");
+        protocol
+            .push_str("comparison=no pooled FPS; drift/invalid/missing controls=inconclusive\n");
         // Results and the most important validity warning come first on the
         // phone; method details must not push every score off the first page.
         let mut text = format!("SPADY_SWEEP_V2\nstatus={status}\nmetrics=FPS avg/1%/0.1%; GPU/CPU ms mean/p99\ncontrols_start_end={}\n",self.control_drift(0,16));
