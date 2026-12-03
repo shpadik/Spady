@@ -16,8 +16,55 @@
 
 use std::mem::size_of;
 
+use crate::hand::rig::held_block_mesh;
 use crate::hand::{arm_pose, camera, HandAssets, HandPose, HandVertex, Mesh, Rig, TextureData};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
+
+/// Where a held block sits in the arm bone's space, in model units: just past
+/// the fist at the end of the 12-unit arm box, a little forward of it.
+const HELD_BLOCK_CENTRE: Vec3 = Vec3::new(-6.0, 10.5, -1.5);
+
+/// Edge of a held block, in model units (Bedrock draws a held block at
+/// roughly 0.4 of a block in first person).
+const HELD_BLOCK_SIZE: f32 = 4.0;
+
+/// Columns of the held-block colour strip; one per block id.
+const HELD_COLOURS: u32 = 16;
+
+/// A texture coordinate at the centre of block `id`'s texel in `row`.
+fn held_uv(id: u16, row: u32) -> [f32; 2] {
+    [
+        (f32::from(id.min(HELD_COLOURS as u16 - 1)) + 0.5) / HELD_COLOURS as f32,
+        (row as f32 + 0.5) / 2.0,
+    ]
+}
+
+/// The held block's mesh in bone space: top in row 0, sides in row 1.
+fn held_mesh(arm: usize, id: u16) -> Mesh {
+    held_block_mesh(
+        arm,
+        HELD_BLOCK_CENTRE,
+        HELD_BLOCK_SIZE,
+        held_uv(id, 0),
+        held_uv(id, 1),
+    )
+}
+
+/// The colour strip: block colours exactly as the terrain shader outputs
+/// them (linear texture, so sampling returns the stored value), grass with
+/// dirt sides as Bedrock's item shows it.
+fn held_colours() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((HELD_COLOURS * 2 * 4) as usize);
+    for row in 0..2 {
+        for id in 0..HELD_COLOURS as u16 {
+            let id = if row == 1 && id == 3 { 2 } else { id };
+            let [r, g, b] = crate::ui::block_color(id);
+            pixels.extend([r, g, b].map(|c| (c * 255.0).round() as u8));
+            pixels.push(255);
+        }
+    }
+    pixels
+}
 
 /// The hand projection, rewritten every frame.
 ///
@@ -135,6 +182,13 @@ pub(crate) struct HandPass {
     /// during a stationary panorama, do not allocate two queue staging writes
     /// for the exact same projection/pose/bob every frame.
     last_state: Option<(Mat4, HandPose, Mat4)>,
+    /// The block in the hand, if the selected hotbar slot holds one.
+    held: Option<u16>,
+    held_mesh: Mesh,
+    held_posed: Mesh,
+    held_bind_group: wgpu::BindGroup,
+    held_vertices: wgpu::Buffer,
+    held_indices: wgpu::Buffer,
 }
 
 impl HandPass {
@@ -210,6 +264,74 @@ impl HandPass {
                 },
             ],
         });
+        let held_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("held block colours"),
+            size: wgpu::Extent3d {
+                width: HELD_COLOURS,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &held_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &held_colours(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(HELD_COLOURS * 4),
+                rows_per_image: Some(2),
+            },
+            wgpu::Extent3d {
+                width: HELD_COLOURS,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+        let held_view = held_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let held_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("held block bind group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&held_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&texture.sampler),
+                },
+            ],
+        });
+        let held_mesh = held_mesh(assets.rig.arm, 1);
+        let held_vertices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("held block vertices"),
+            size: (held_mesh.vertices.len() * size_of::<HandVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let held_indices = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("held block indices"),
+                contents: bytemuck::cast_slice(&held_mesh.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hand pipeline layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
@@ -303,7 +425,26 @@ impl HandPass {
             mesh: assets.mesh.clone(),
             posed: Mesh::default(),
             last_state: None,
+            held: None,
+            held_mesh,
+            held_posed: Mesh::default(),
+            held_bind_group,
+            held_vertices,
+            held_indices,
         }
+    }
+
+    /// Puts block `id` in the hand, or empties it. Takes effect at the next
+    /// [`Self::set`].
+    pub(crate) fn set_held(&mut self, id: Option<u16>) {
+        if self.held == id {
+            return;
+        }
+        self.held = id;
+        if let Some(id) = id {
+            self.held_mesh = held_mesh(self.rig.arm, id);
+        }
+        self.last_state = None;
     }
 
     /// Poses the arm for this frame and uploads the result.
@@ -342,6 +483,19 @@ impl HandPass {
                 bytemuck::cast_slice(&self.posed.vertices),
             );
         }
+        if self.held.is_some() {
+            self.held_mesh.pose_into(
+                &self.rig,
+                camera(motion),
+                arm_pose(pose),
+                &mut self.held_posed,
+            );
+            queue.write_buffer(
+                &self.held_vertices,
+                0,
+                bytemuck::cast_slice(&self.held_posed.vertices),
+            );
+        }
     }
 
     /// Draws the hand into an already-started pass.
@@ -354,6 +508,12 @@ impl HandPass {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.index_count, 0, 0..1);
+        if self.held.is_some() {
+            pass.set_bind_group(0, &self.held_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.held_vertices.slice(..));
+            pass.set_index_buffer(self.held_indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..36, 0, 0..1);
+        }
     }
 }
 

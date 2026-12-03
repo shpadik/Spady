@@ -101,6 +101,9 @@ pub(crate) struct Hud {
     last_readout: Option<(u32, u32, u32)>,
     readout_text: String,
     pub(super) panel: super::benchmark_ui::Panel,
+    /// The game UI (touch controls, hotbar, screens), between the crosshair
+    /// and the benchmark panel.
+    pub(super) ui: super::ui::UiPass,
 }
 
 impl Hud {
@@ -173,6 +176,7 @@ impl Hud {
             last_readout: None,
             readout_text: String::with_capacity(9),
             panel: super::benchmark_ui::Panel::default(),
+            ui: super::ui::UiPass::new(device, format),
         }
     }
 
@@ -213,12 +217,14 @@ impl Hud {
 
     /// Draws the readout into an already-started pass.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.vertex_count == 0 {
-            return;
+        if self.vertex_count != 0 {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_vertex_buffer(0, self.buffer.slice(..));
+            pass.draw(0..self.vertex_count, 0..1);
         }
+        self.ui.draw(pass);
+        // The benchmark panel shares the flat-colour pipeline and sits on top.
         pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, self.buffer.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
         self.panel.draw(pass);
     }
 }
