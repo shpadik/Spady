@@ -17,6 +17,7 @@ pub mod streaming;
 pub mod sweep;
 
 mod app;
+mod live_fps;
 // Immersive mode is an Android-only concern, and the JNI code needs the
 // activity handle that only that entry point has.
 mod clipboard;

@@ -42,6 +42,8 @@ mod hand;
 mod hud;
 mod scale;
 pub mod terrain_batches;
+mod vertex_arena;
+use vertex_arena::{VertexAllocation, VertexArena};
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -169,7 +171,9 @@ struct SurfaceState {
 /// World geometry living in GPU buffers.
 struct Geometry {
     bounds: WorldBounds,
-    vertex_buffer: wgpu::Buffer,
+    vertex_buffer: Option<wgpu::Buffer>,
+    vertex_bytes: u64,
+    allocation: Option<VertexAllocation>,
     /// None uses the renderer's shared canonical quad indices.
     index_buffer: Option<wgpu::Buffer>,
     index_count: u32,
@@ -252,6 +256,7 @@ pub struct Renderer {
     /// `None` until the world finishes loading; the frame is then sky only.
     geometry: Option<Geometry>,
     columns: HashMap<(i32, i32), Geometry>,
+    vertex_arena: Option<VertexArena>,
     visible_columns: Vec<((i32, i32), f32)>,
     quad_indices: Option<wgpu::Buffer>,
     quad_index_capacity: usize,
@@ -276,6 +281,7 @@ pub struct Renderer {
     scale_pass: Option<scale::ScalePass>,
     scaled: Option<scale::ScaledFrame>,
     camera_eye: Option<Vec3>,
+    surface_epoch: u64,
 }
 
 impl Renderer {
@@ -344,6 +350,7 @@ impl Renderer {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| gpu_timing::GpuTiming::new(&device, &queue));
         let mut renderer = Self {
+            vertex_arena: VertexArena::new(&device),
             instance,
             adapter,
             device,
@@ -373,6 +380,7 @@ impl Renderer {
             scale_pass: None,
             scaled: None,
             camera_eye: None,
+            surface_epoch: 0,
         };
         renderer.resume(&window)?;
         Ok(renderer)
@@ -462,6 +470,7 @@ impl Renderer {
         });
 
         Ok(Self {
+            vertex_arena: VertexArena::new(&device),
             instance,
             adapter,
             device,
@@ -496,6 +505,7 @@ impl Renderer {
             scale_pass: None,
             scaled: None,
             camera_eye: None,
+            surface_epoch: 0,
         })
     }
 
@@ -510,6 +520,9 @@ impl Renderer {
     /// cannot present to it. The renderer stays usable; [`Self::is_ready`] then
     /// reports `false` and draws are skipped.
     pub fn resume(&mut self, window: &Arc<Window>) -> Result<(), String> {
+        // Release the old native-window swapchain BEFORE creating another.
+        self.surface = None;
+        self.scaled = None;
         // `wgpu::Instance` and `wgpu::Adapter` are cheap handles; cloning them
         // keeps the borrow checker out of reconfiguring `self.surface`.
         let instance = self.instance.clone();
@@ -525,7 +538,8 @@ impl Renderer {
         // Uncapped: `AutoNoVsync` uses immediate or mailbox presentation when
         // the driver has it, so the frame rate is not pinned to the display's
         // refresh. wgpu falls back to fifo when neither is available.
-        config.present_mode = wgpu::PresentMode::AutoNoVsync;
+        config.present_mode = self.settings.present_mode;
+        config.desired_maximum_frame_latency = self.settings.max_frame_latency;
         log::info!("present_mode = {:?}", config.present_mode);
         surface.configure(&self.device, &config);
         let depth_view = create_depth_view(&self.device, &config);
@@ -535,6 +549,50 @@ impl Renderer {
             config,
             depth_view,
         });
+        self.surface_epoch = self.surface_epoch.wrapping_add(1);
+        self.rebuild_scaled();
+        Ok(())
+    }
+
+    /// Equal presentation-resource reset before EVERY sweep trial and restore.
+    ///
+    /// Wait only between trials, never in a measured frame. Release the old
+    /// surface/swapchain, scaled targets/pipeline and query ring, not merely
+    /// reconfigure an existing swapchain. Instance, device, world and external
+    /// compositor/power state remain: this is not a fresh process/clock reset.
+    pub fn reset_benchmark_surface(
+        &mut self,
+        window: &Arc<Window>,
+        settings: SweepSettings,
+    ) -> Result<(), String> {
+        self.validate_sweep_settings(settings)?;
+        if window.inner_size().width == 0 || window.inner_size().height == 0 {
+            return Err("surface_reset_zero_size".into());
+        }
+        self.surface = None;
+        self.scaled = None;
+        self.scale_pass = None;
+        self.gpu_timing = None;
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("surface_reset_drain: {e}"))?;
+        self.settings = settings;
+        self.resume(window)?;
+        self.gpu_timing = self
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| gpu_timing::GpuTiming::new(&self.device, &self.queue));
+        for geometry in self.columns.values_mut() {
+            if let Some(batches) = &mut geometry.batches {
+                batches.enable(&self.device, settings.terrain_batches);
+            }
+        }
+        log::info!(
+            "Benchmark surface reset epoch {}: {:?}",
+            self.surface_epoch,
+            settings
+        );
         Ok(())
     }
 
@@ -562,6 +620,9 @@ impl Renderer {
             return;
         }
         if let Some(state) = self.surface.as_mut() {
+            if state.config.width == size.width && state.config.height == size.height {
+                return;
+            }
             state.config.width = size.width;
             state.config.height = size.height;
             state.surface.configure(&self.device, &state.config);
@@ -577,6 +638,31 @@ impl Renderer {
     /// Changes are temporary, between trials, never persisted as defaults.
     /// Unsupported explicit present modes are rejected rather than substituted.
     pub fn apply_sweep_settings(&mut self, settings: SweepSettings) -> Result<(), String> {
+        self.validate_sweep_settings(settings)?;
+        if let Some(state) = &mut self.surface {
+            // Offscreen scale, batching and a CPU cap do not change swapchain
+            // parameters. Avoid needless driver/compositor transitions.
+            if swapchain_settings_changed(
+                state.config.present_mode,
+                state.config.desired_maximum_frame_latency,
+                settings,
+            ) {
+                state.config.present_mode = settings.present_mode;
+                state.config.desired_maximum_frame_latency = settings.max_frame_latency;
+                state.surface.configure(&self.device, &state.config);
+            }
+        }
+        self.settings = settings;
+        for geometry in self.columns.values_mut() {
+            if let Some(batches) = &mut geometry.batches {
+                batches.enable(&self.device, settings.terrain_batches);
+            }
+        }
+        self.rebuild_scaled();
+        Ok(())
+    }
+
+    fn validate_sweep_settings(&self, settings: SweepSettings) -> Result<(), String> {
         // Reduced-resolution trials use the surface's upscale/native HUD path.
         // Refuse them headless instead of silently omitting that work.
         if self.surface.is_none() && settings.scale_percent != 100 {
@@ -587,7 +673,7 @@ impl Renderer {
         {
             return Err("invalid_sweep_settings".into());
         }
-        if let Some(state) = &mut self.surface {
+        if let Some(state) = &self.surface {
             let modes = state.surface.get_capabilities(&self.adapter).present_modes;
             if !matches!(
                 settings.present_mode,
@@ -596,17 +682,7 @@ impl Renderer {
             {
                 return Err("present_mode_unsupported".into());
             }
-            state.config.present_mode = settings.present_mode;
-            state.config.desired_maximum_frame_latency = settings.max_frame_latency;
-            state.surface.configure(&self.device, &state.config);
         }
-        self.settings = settings;
-        for geometry in self.columns.values_mut() {
-            if let Some(batches) = &mut geometry.batches {
-                batches.enable(&self.device, settings.terrain_batches);
-            }
-        }
-        self.rebuild_scaled();
         Ok(())
     }
 
@@ -679,7 +755,9 @@ impl Renderer {
         );
         self.geometry = Some(Geometry {
             bounds: WorldBounds::of(vertices),
-            vertex_buffer,
+            vertex_bytes: vertex_buffer.size(),
+            vertex_buffer: Some(vertex_buffer),
+            allocation: None,
             index_buffer: Some(index_buffer),
             index_count: indices.len() as u32,
             origin_buffer: None,
@@ -690,6 +768,9 @@ impl Renderer {
     /// Uploads one independently disposable column. Empty columns consume no
     /// GPU buffers but remain marked resident by the streamer/collision map.
     pub fn set_column(&mut self, column: (i32, i32), vertices: &[MeshVertex], indices: &[u32]) {
+        // Uploads run before frame encoding; every previous use is submitted.
+        // Release the old token first so remeshing can reuse its bounded space.
+        self.remove_column(column);
         if indices.is_empty() {
             self.remove_column(column);
             return;
@@ -750,11 +831,21 @@ impl Renderer {
             )
         };
         let origin = [column.0 as f32 * 16.0, 0.0, column.1 as f32 * 16.0];
+        let allocation = self
+            .vertex_arena
+            .as_mut()
+            .and_then(|a| a.allocate(&self.device, &self.queue, &packed, origin));
         let geometry = Geometry {
             bounds: WorldBounds::of(vertices),
             batches,
-            vertex_buffer: buffer("packed column vertices", bytemuck::cast_slice(&packed)),
-            origin_buffer: Some(buffer("column origin", bytemuck::cast_slice(&origin))),
+            vertex_bytes: (packed.len() * size_of::<PackedMeshVertex>()) as u64,
+            allocation,
+            vertex_buffer: allocation
+                .is_none()
+                .then(|| buffer("packed column vertices", bytemuck::cast_slice(&packed))),
+            origin_buffer: allocation
+                .is_none()
+                .then(|| buffer("column origin", bytemuck::cast_slice(&origin))),
             index_buffer: (!shared).then(|| {
                 wgpu::util::DeviceExt::create_buffer_init(
                     &self.device,
@@ -772,7 +863,12 @@ impl Renderer {
 
     /// Frees both GPU buffers when a column leaves the hysteresis radius.
     pub fn remove_column(&mut self, column: (i32, i32)) {
-        self.columns.remove(&column);
+        if let Some(g) = self.columns.remove(&column) {
+            if let (Some(arena), Some(allocation)) = (&mut self.vertex_arena, g.allocation) {
+                let freed = arena.free(allocation);
+                debug_assert!(freed);
+            }
+        }
     }
 
     /// Measures first presented terrain from the start of database opening.
@@ -832,7 +928,7 @@ impl Renderer {
                 0,
             )
         };
-        let resident_bytes: u64 = self.columns.values().map(|g| g.vertex_buffer.size()).sum();
+        let resident_bytes: u64 = self.columns.values().map(|g| g.vertex_bytes).sum();
         let resident_triangles: u64 = self
             .columns
             .values()
@@ -851,6 +947,9 @@ impl Renderer {
              resident_nonempty_columns={}\nresident_vertex_bytes={}\nresident_triangles={}\n\
              render_scale_percent={}\ninternal_resolution_px={}x{}\nfps_cap={:?}\nterrain_face_batches={}\n\
              resident_batch_cpu_vertex_bytes={}\nresident_batch_gpu_vertex_bytes={}\n\
+             surface_epoch={}\nswapchain_image_count=unavailable_safe_wgpu_api\n\
+             terrain_arena_vertex_capacity_bytes={}\nterrain_arena_vertex_limit_bytes={}\n\
+             terrain_arena_origin_capacity={}\nterrain_arena_origin_limit={}\n\
              terrain_early_z=opaque no-discard replace-blend depth-write Less MSAA1\n",
             single_line(&info.name),
             info.backend,
@@ -872,6 +971,11 @@ impl Renderer {
             settings.scale_percent, internal_w, internal_h, settings.fps_cap, settings.terrain_batches,
             self.columns.values().filter_map(|g|g.batches.as_ref()).map(|b|b.vertices.len()*8).sum::<usize>(),
             self.columns.values().filter_map(|g|g.batches.as_ref()).filter_map(|b|b.buffer.as_ref()).map(|b|b.size()).sum::<u64>(),
+            self.surface_epoch,
+            self.vertex_arena.as_ref().map_or(0,VertexArena::vertex_capacity_bytes),
+            self.vertex_arena.as_ref().map_or(0,VertexArena::max_vertex_capacity_bytes),
+            self.vertex_arena.as_ref().map_or(0,VertexArena::origin_capacity_slots),
+            self.vertex_arena.as_ref().map_or(0,VertexArena::max_origin_capacity_slots),
         )
     }
 
@@ -1231,6 +1335,7 @@ impl Renderer {
             self.drew_column = false;
             let mut pipeline_packed = None;
             let mut shared_indices_bound = false;
+            let mut arena_bound = false;
             for geometry in self
                 .geometry
                 .iter()
@@ -1241,7 +1346,7 @@ impl Renderer {
                         .map(|(key, _)| &self.columns[key]),
                 )
             {
-                let packed = geometry.origin_buffer.is_some();
+                let packed = geometry.origin_buffer.is_some() || geometry.allocation.is_some();
                 if pipeline_packed != Some(packed) {
                     pass.set_pipeline(if packed {
                         &self.packed_pipeline
@@ -1250,17 +1355,38 @@ impl Renderer {
                     });
                     pipeline_packed = Some(packed);
                 }
-                if let Some(origin) = &geometry.origin_buffer {
-                    pass.set_vertex_buffer(1, origin.slice(..));
-                }
                 let batches = if self.settings.terrain_batches && self.camera_eye.is_some() {
                     geometry.batches.as_ref().filter(|b| b.buffer.is_some())
                 } else {
                     None
                 };
-                let vertices =
-                    batches.map_or(&geometry.vertex_buffer, |b| b.buffer.as_ref().unwrap());
-                pass.set_vertex_buffer(0, vertices.slice(..));
+                let origin_slot = geometry.allocation.map_or(0, |a| a.origin_slot());
+                if let Some(allocation) = geometry.allocation {
+                    let arena = self.vertex_arena.as_ref().unwrap();
+                    if !arena_bound {
+                        pass.set_vertex_buffer(0, arena.vertex_buffer().slice(..));
+                        pass.set_vertex_buffer(1, arena.origin_buffer().slice(..));
+                        arena_bound = true;
+                    }
+                    debug_assert_eq!(
+                        u64::from(allocation.vertex_count()) * 8,
+                        geometry.vertex_bytes
+                    );
+                    if let Some(b) = batches {
+                        pass.set_vertex_buffer(0, b.buffer.as_ref().unwrap().slice(..));
+                        arena_bound = false;
+                    }
+                } else {
+                    if let Some(origin) = &geometry.origin_buffer {
+                        pass.set_vertex_buffer(1, origin.slice(..));
+                    }
+                    let vertices = batches.map_or_else(
+                        || geometry.vertex_buffer.as_ref().unwrap(),
+                        |b| b.buffer.as_ref().unwrap(),
+                    );
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    arena_bound = false;
+                }
                 if let Some(indices) = &geometry.index_buffer {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     shared_indices_bound = false;
@@ -1281,7 +1407,7 @@ impl Renderer {
                         pass.draw_indexed(
                             0..((range.end - range.start) / 4 * 6),
                             range.start as i32,
-                            0..1,
+                            origin_slot..origin_slot + 1,
                         );
                         self.last_draw.draw_calls += 1;
                         self.last_draw.vertices += vertices;
@@ -1293,17 +1419,17 @@ impl Renderer {
                     self.drew_column |= drew;
                     continue;
                 }
-                pass.draw_indexed(0..geometry.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    0..geometry.index_count,
+                    geometry.allocation.map_or(0, |a| a.vertex_start() as i32),
+                    origin_slot..origin_slot + 1,
+                );
                 self.last_draw.draw_calls += 1;
                 self.last_draw.columns += 1;
                 self.last_draw.triangles += u64::from(geometry.index_count) / 3;
-                self.last_draw.vertex_bytes += geometry.vertex_buffer.size();
-                let stride = if geometry.origin_buffer.is_some() {
-                    8
-                } else {
-                    28
-                };
-                self.last_draw.vertices += geometry.vertex_buffer.size() / stride;
+                self.last_draw.vertex_bytes += geometry.vertex_bytes;
+                let stride = if packed { 8 } else { 28 };
+                self.last_draw.vertices += geometry.vertex_bytes / stride;
                 self.drew_column |= geometry.index_count > 0;
             }
         }
@@ -1602,6 +1728,12 @@ fn front_to_back(a: &((i32, i32), f32), b: &((i32, i32), f32)) -> std::cmp::Orde
     a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
 }
 
+/// Only these settings belong to the native swapchain; offscreen targets and
+/// pacing must not quietly trigger a compositor transition.
+fn swapchain_settings_changed(mode: wgpu::PresentMode, latency: u32, next: SweepSettings) -> bool {
+    mode != next.present_mode || latency != next.max_frame_latency
+}
+
 fn create_depth_view(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
@@ -1627,6 +1759,122 @@ fn create_depth_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_cap_batches_and_identical_settings_do_not_reconfigure_swapchain() {
+        let base = SweepSettings {
+            scale_percent: 100,
+            max_frame_latency: 2,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            fps_cap: None,
+            terrain_batches: false,
+        };
+        let changed = |s| swapchain_settings_changed(base.present_mode, base.max_frame_latency, s);
+        assert!(!changed(base));
+        for scale_percent in [70, 85, 100] {
+            assert!(!changed(SweepSettings {
+                scale_percent,
+                fps_cap: Some(120),
+                terrain_batches: true,
+                ..base
+            }));
+        }
+        assert!(changed(SweepSettings {
+            present_mode: wgpu::PresentMode::Fifo,
+            ..base
+        }));
+        assert!(changed(SweepSettings {
+            max_frame_latency: 1,
+            ..base
+        }));
+        assert!(changed(SweepSettings {
+            max_frame_latency: 3,
+            ..base
+        }));
+    }
+
+    /// Optional real GPU proof: arena/default/fallback/static/batch draws must
+    /// keep their origins and primitive order after replacement and slot reuse.
+    #[test]
+    #[ignore = "requires a headless GPU; run explicitly on the proof worker"]
+    fn arena_columns_match_legacy_after_replacement_removal_and_mixed_bindings() {
+        use spady_world::{ChunkData, SubchunkLayer};
+        let assets = HandAssets::embedded();
+        let mut pooled = Renderer::new_headless(320, 180, &assets).unwrap();
+        let mut legacy = Renderer::new_headless(320, 180, &assets).unwrap();
+        legacy.vertex_arena = None;
+        let eye = Vec3::new(8.0, 50.0, 80.0);
+        let view = Mat4::perspective_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1, 300.0)
+            * Mat4::look_at_rh(eye, Vec3::new(8.0, 0.0, -30.0), Vec3::Y);
+        let mut mesher = spady_world::mesh::ColumnMesher::default();
+        for r in [&mut pooled, &mut legacy] {
+            r.set_view(view);
+            r.set_camera_eye(eye);
+            r.set_fps(0.0);
+        }
+        for pass in 0..2 {
+            for z in -5..5 {
+                for x in -4..4 {
+                    let column = (x, z);
+                    let chunks = [ChunkData {
+                        x,
+                        z,
+                        index: 0,
+                        layers: vec![SubchunkLayer {
+                            bits_per_index: 1,
+                            palette_type: 0,
+                            palette: vec![],
+                            block_grid: vec![if pass == 0 { 1 } else { 3 }; 4096],
+                        }],
+                    }];
+                    let mesh = mesher.mesh_with_neighbors(&chunks, &[]);
+                    // Force several legacy fallbacks among arena columns.
+                    let arena = if x == 0 {
+                        pooled.vertex_arena.take()
+                    } else {
+                        None
+                    };
+                    pooled.set_column(column, &mesh.vertices, &mesh.indices);
+                    if let Some(arena) = arena {
+                        pooled.vertex_arena = Some(arena);
+                    }
+                    legacy.set_column(column, &mesh.vertices, &mesh.indices);
+                }
+            }
+            assert_eq!(
+                pooled.render_to_rgba().unwrap(),
+                legacy.render_to_rgba().unwrap()
+            );
+            assert_eq!(
+                pooled.last_draw_stats().vertex_bytes,
+                legacy.last_draw_stats().vertex_bytes
+            );
+            for z in -5..5 {
+                pooled.remove_column((1, z));
+                legacy.remove_column((1, z));
+            }
+            assert_eq!(
+                pooled.render_to_rgba().unwrap(),
+                legacy.render_to_rgba().unwrap()
+            );
+            for r in [&mut pooled, &mut legacy] {
+                let mut s = r.sweep_settings();
+                s.terrain_batches = true;
+                r.apply_sweep_settings(s).unwrap();
+            }
+            assert_eq!(
+                pooled.render_to_rgba().unwrap(),
+                legacy.render_to_rgba().unwrap()
+            );
+            for r in [&mut pooled, &mut legacy] {
+                let mut s = r.sweep_settings();
+                s.terrain_batches = false;
+                r.apply_sweep_settings(s).unwrap();
+            }
+        }
+        assert!(pooled.columns.values().any(|g| g.allocation.is_some()));
+        assert!(pooled.columns.values().any(|g| g.allocation.is_none()));
+    }
 
     fn vertex(position: Vec3) -> MeshVertex {
         MeshVertex {

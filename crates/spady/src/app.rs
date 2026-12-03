@@ -214,7 +214,7 @@ pub(crate) struct App {
     /// When the previous frame started, for the tick accumulator.
     last_frame: Instant,
     /// Smoothed frames per second, for the corner counter.
-    fps: f32,
+    live_fps: crate::live_fps::LiveFps,
     /// Eye position from the previous physics tick, for interpolation.
     previous_position: Vec3,
 }
@@ -261,7 +261,7 @@ impl App {
             jump_requested: false,
             attack_requested: false,
             last_frame: Instant::now(),
-            fps: 0.0,
+            live_fps: crate::live_fps::LiveFps::default(),
             previous_position: eye,
         }
     }
@@ -630,10 +630,21 @@ impl App {
             }
             self.benchmark.result = Some(state.report.render());
             if let Some(renderer) = &mut self.renderer {
-                if let Err(error) = renderer.apply_sweep_settings(state.saved) {
+                let restored = if renderer.is_ready() {
+                    self.window
+                        .as_ref()
+                        .ok_or_else(|| "window_unavailable".into())
+                        .and_then(|window| renderer.reset_benchmark_surface(window, state.saved))
+                } else {
+                    // Android's native window is already being destroyed.
+                    // Restore logical settings now; resume creates the surface.
+                    renderer.apply_sweep_settings(state.saved)
+                };
+                if let Err(error) = restored {
                     log::error!("Failed to restore sweep defaults: {error}");
                 }
             }
+            self.live_fps.reset();
             self.sweep = None;
             self.next_capped_frame = Instant::now();
             log::info!("SWEEP restored defaults");
@@ -710,10 +721,16 @@ impl App {
             .set_durations(sweep::WARMUP_SECONDS, sweep::MEASURE_SECONDS);
         self.next_capped_frame = Instant::now();
         if let Some(renderer) = &mut self.renderer {
-            if let Err(reason) = renderer.apply_sweep_settings(trial.settings) {
+            let reset = self
+                .window
+                .as_ref()
+                .ok_or_else(|| "window_unavailable".into())
+                .and_then(|window| renderer.reset_benchmark_surface(window, trial.settings));
+            if let Err(reason) = reset {
                 self.benchmark.abort(&reason);
             }
         }
+        self.live_fps.reset();
         let s = self.sweep.as_ref().unwrap();
         log::info!(
             "SWEEP trial {}/{}: {}",
@@ -992,6 +1009,8 @@ pub fn spawn_point(collision: &Collision, bounds: WorldBounds) -> Vec3 {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.live_fps.reset();
+        self.pending_cpu = CpuPhases::default();
         // The window is kept across suspend/resume; only the surface that draws
         // into it is dropped, because that is what Android invalidates.
         let window = match &self.window {
@@ -1064,14 +1083,17 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.live_fps.reset();
         self.abort_benchmark("app_suspended");
-        self.finish_benchmark();
         // Android destroys the native window after this, so the surface must go
         // first. Without this the app crashes when backgrounded or locked.
         if let Some(renderer) = &mut self.renderer {
             renderer.suspend();
         }
+        self.finish_benchmark();
+        self.pending_cpu = CpuPhases::default();
+        event_loop.set_control_flow(ControlFlow::Wait);
         // Held touches will never see their release event.
         self.look_touch = None;
         self.move_touch = None;
@@ -1116,10 +1138,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
+                self.live_fps.reset();
                 self.abort_benchmark("window_not_foreground");
                 self.clear_input();
             }
             WindowEvent::Resized(size) => {
+                self.live_fps.reset();
                 self.abort_benchmark("resolution_changed");
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
@@ -1156,8 +1180,10 @@ impl ApplicationHandler for App {
                     self.pending_cpu.encode_hud += render_cpu.encode_hud;
                     self.pending_cpu.encode_finish += render_cpu.encode_finish;
                     if presented {
+                        let now = Instant::now();
                         self.benchmark
-                            .presented_with_cpu(Instant::now(), stats, self.pending_cpu);
+                            .presented_with_cpu(now, stats, self.pending_cpu);
+                        self.live_fps.presented(now);
                         self.pending_cpu = CpuPhases::default();
                     } else if matches!(self.benchmark.phase, Phase::Warmup | Phase::Measuring) {
                         self.abort_benchmark("surface_present_skipped");
@@ -1196,15 +1222,8 @@ impl ApplicationHandler for App {
         }
         self.update_benchmark(now);
 
-        // Smoothed so the number is readable rather than flickering every frame.
-        let instant = if dt > 0.0 { 1.0 / dt } else { 0.0 };
-        self.fps = if self.fps == 0.0 {
-            instant
-        } else {
-            self.fps * 0.9 + instant * 0.1
-        };
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_fps(self.fps);
+            renderer.set_fps(self.live_fps.fps());
         }
         self.pending_cpu.mesh_upload += upload_ms;
         self.pending_cpu.update_streaming +=
@@ -1215,13 +1234,12 @@ impl ApplicationHandler for App {
         // suspended there is no surface, so asking for frames would be wasted.
         if self.renderer.as_ref().is_some_and(Renderer::is_ready) {
             if let Some(window) = &self.window {
-                let cap = if self.benchmark.phase == Phase::Pausing {
-                    Some(10)
-                } else {
-                    self.renderer
-                        .as_ref()
-                        .and_then(|r| r.sweep_settings().fps_cap)
-                };
+                // Do not inject a special 10-FPS pause into a settings test:
+                // Android's compositor/governor can retain that cadence state.
+                let cap = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.sweep_settings().fps_cap);
                 if let Some(fps) = cap {
                     let now = Instant::now();
                     if now >= self.next_capped_frame {
@@ -1235,6 +1253,10 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+        } else {
+            // Poll while suspended counts event wakes, burns CPU and can feed
+            // bogus live FPS after resume. Platform/input events wake Wait.
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
