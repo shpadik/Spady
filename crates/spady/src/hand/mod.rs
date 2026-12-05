@@ -232,7 +232,9 @@ mod tests {
             assets
                 .texture
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|texel| texel != first),
             "the skin is one flat colour"
         );
@@ -291,10 +293,12 @@ mod tests {
     }
 
     /// The posed faces of one box, four vertices each.
-    fn faces(mesh: &Mesh, part: usize) -> Vec<&[HandVertex]> {
+    fn faces(mesh: &Mesh, part: usize) -> Vec<&[HandVertex; 4]> {
         let part = &mesh.parts[part];
         mesh.vertices[part.first_vertex..part.first_vertex + part.vertex_count]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .collect()
     }
 

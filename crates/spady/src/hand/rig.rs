@@ -390,9 +390,9 @@ impl Rig {
     #[must_use]
     pub fn mesh(&self) -> Mesh {
         let mut mesh = Mesh::default();
-        for bone in 0..self.bones.len() {
+        for (bone, data) in self.bones.iter().enumerate() {
             let first_vertex = mesh.vertices.len();
-            for cube in &self.bones[bone].cubes {
+            for cube in &data.cubes {
                 push_cube(cube, &mut mesh);
             }
             if mesh.vertices.len() > first_vertex {
@@ -595,7 +595,7 @@ mod tests {
     #[test]
     fn each_face_is_the_four_corners_of_its_box() {
         let rig = Rig::player();
-        for face in rig.mesh().vertices.chunks_exact(4) {
+        for face in rig.mesh().vertices.as_chunks::<4>().0 {
             // A face spans two axes, so exactly one component is constant.
             let constant = (0..3)
                 .filter(|axis| {

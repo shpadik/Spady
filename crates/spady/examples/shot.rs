@@ -319,7 +319,7 @@ fn render_cpu(
 
     let light = Vec3::new(0.35, 0.9, 0.25).normalize();
 
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let corners = [
             vertices[triangle[0] as usize],
             vertices[triangle[1] as usize],
@@ -376,7 +376,7 @@ fn draw_hand_cpu(frame: &HandFrame, width: usize, height: usize, colour: &mut [[
     // A fresh buffer: the hand's own pass clears depth before it draws.
     let mut depth = vec![0.0_f32; width * height];
 
-    for triangle in frame.mesh.indices.chunks_exact(3) {
+    for triangle in frame.mesh.indices.as_chunks::<3>().0 {
         let corners = [0_usize, 1, 2].map(|slot| frame.mesh.vertices[triangle[slot] as usize]);
         // The normal is already in camera space, flipped where the mirror
         // reversed the face, so the shader's lambert is all that is left.
