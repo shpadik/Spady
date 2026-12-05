@@ -25,9 +25,12 @@ struct VertexOutput {
     @location(1) shade: f32,
 };
 
-// Light arriving from up and slightly to the left of the camera, in camera
-// space. Fixed to the view, so turning does not repaint the arm.
-const LIGHT_DIRECTION: vec3<f32> = vec3<f32>(-0.35, 0.55, -0.75);
+// Direction *towards* the light, in camera space: up, slightly to the left,
+// and from behind the eye (`+Z` points back at the viewer), so the faces the
+// player sees are the lit ones. Fixed to the view, so turning does not repaint
+// the arm. The CPU-side screenshot rasteriser in `examples/shot.rs` uses the
+// same vector.
+const LIGHT_DIRECTION: vec3<f32> = vec3<f32>(-0.35, 0.55, 0.75);
 // A hand is close to the eye and mostly lit by the sky; keeping the ambient term
 // high stops the underside from going black.
 const AMBIENT: f32 = 0.62;
@@ -38,8 +41,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.clip_position = hand.view_proj * vec4<f32>(in.position, 1.0);
     out.uv = in.uv;
 
-    // The normal is in camera space too, and the CPU has already negated it
-    // where the model-to-view mirror reversed the face.
+    // The normal is in camera space too, already posed by the CPU, and points
+    // out of the arm.
     let normal = normalize(in.normal);
     let lambert = max(dot(normal, normalize(LIGHT_DIRECTION)), 0.0);
     out.shade = AMBIENT + (1.0 - AMBIENT) * lambert;

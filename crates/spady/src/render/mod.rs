@@ -1,8 +1,8 @@
-//! wgpu renderer for one uploaded world mesh.
+//! wgpu renderer for independently uploaded terrain columns.
 //!
-//! This is deliberately one static draw call: the whole world is flattened into
-//! a single vertex/index pair and drawn with a flat-colour shader. There is no
-//! chunk streaming, culling, or texture atlas yet.
+//! Each visible column gets one draw call after conservative frustum culling.
+//! A static geometry upload remains available for the screenshot harness.
+//! Pipelines, hand depth behaviour and HUD are shared by both paths.
 //!
 //! # Surface lifetime
 //!
@@ -24,8 +24,9 @@
 //! # The first-person hand
 //!
 //! After the world, a second pass clears the depth buffer and draws the arm from
-//! [`crate::hand`] over everything else, with depth writes disabled. Clearing
-//! depth is what keeps the hand in front of a wall the player is touching, and
+//! [`crate::hand`] over everything else; the arm writes depth within that pass
+//! so its own faces sort. Clearing depth is what keeps the hand in front of a
+//! wall the player is touching, and
 //! drawing it in its own pass means it shares no transform or projection with
 //! the world.
 //!
@@ -38,9 +39,11 @@
 mod hand;
 mod hud;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::time::Instant;
 
 use self::hand::HandPass;
 use crate::hand::{HandAssets, HandPose};
@@ -98,6 +101,30 @@ impl WorldBounds {
         Self { min, max }
     }
 
+    /// Conservative positive-vertex AABB test against the six wgpu clip
+    /// planes. Near is Z >= 0 (not OpenGL's Z >= -W); planes need no normalizing.
+    #[must_use]
+    pub fn in_frustum(&self, view_projection: Mat4) -> bool {
+        let m = view_projection.transpose();
+        let rows = [m.x_axis, m.y_axis, m.z_axis, m.w_axis];
+        let planes = [
+            rows[3] + rows[0],
+            rows[3] - rows[0],
+            rows[3] + rows[1],
+            rows[3] - rows[1],
+            rows[2],
+            rows[3] - rows[2],
+        ];
+        planes.iter().all(|p| {
+            let v = Vec3::new(
+                if p.x >= 0.0 { self.max.x } else { self.min.x },
+                if p.y >= 0.0 { self.max.y } else { self.min.y },
+                if p.z >= 0.0 { self.max.z } else { self.min.z },
+            );
+            p.truncate().dot(v) + p.w >= 0.0
+        })
+    }
+
     /// Centre of the box.
     #[must_use]
     pub fn center(&self) -> Vec3 {
@@ -135,6 +162,7 @@ struct SurfaceState {
 
 /// World geometry living in GPU buffers.
 struct Geometry {
+    bounds: WorldBounds,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -186,6 +214,10 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// `None` until the world finishes loading; the frame is then sky only.
     geometry: Option<Geometry>,
+    columns: HashMap<(i32, i32), Geometry>,
+    view_projection: Mat4,
+    stream_start: Option<Instant>,
+    drew_column: bool,
     camera_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     surface: Option<SurfaceState>,
@@ -265,6 +297,10 @@ impl Renderer {
             queue,
             pipeline,
             geometry: None,
+            columns: HashMap::new(),
+            view_projection: Mat4::IDENTITY,
+            stream_start: None,
+            drew_column: false,
             camera_buffer,
             bind_group,
             surface: None,
@@ -362,6 +398,10 @@ impl Renderer {
             queue,
             pipeline,
             geometry: None,
+            columns: HashMap::new(),
+            view_projection: Mat4::IDENTITY,
+            stream_start: None,
+            drew_column: false,
             camera_buffer,
             bind_group,
             surface: None,
@@ -478,16 +518,43 @@ impl Renderer {
                 usage: wgpu::BufferUsages::INDEX,
             },
         );
-        log::info!(
+        log::debug!(
             "Uploaded {} vertices and {} indices to the GPU",
             vertices.len(),
             indices.len()
         );
         self.geometry = Some(Geometry {
+            bounds: WorldBounds::of(vertices),
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
         });
+    }
+
+    /// Uploads one independently disposable column. Empty columns consume no
+    /// GPU buffers but remain marked resident by the streamer/collision map.
+    pub fn set_column(&mut self, column: (i32, i32), vertices: &[MeshVertex], indices: &[u32]) {
+        if indices.is_empty() {
+            self.remove_column(column);
+            return;
+        }
+        // Reuse the legacy uploader without discarding the screenshot harness's
+        // static geometry. Runtime terrain is always stored by column.
+        let static_geometry = self.geometry.take();
+        self.set_geometry(vertices, indices);
+        let geometry = self.geometry.take().unwrap();
+        self.geometry = static_geometry;
+        self.columns.insert(column, geometry);
+    }
+
+    /// Frees both GPU buffers when a column leaves the hysteresis radius.
+    pub fn remove_column(&mut self, column: (i32, i32)) {
+        self.columns.remove(&column);
+    }
+
+    /// Measures first presented terrain from the start of database opening.
+    pub fn measure_stream_start(&mut self, started: Instant) {
+        self.stream_start = Some(started);
     }
 
     /// Records the rate the corner readout should show.
@@ -512,6 +579,7 @@ impl Renderer {
     /// The app calls this every frame, because the player moves and turns
     /// continuously rather than per input event.
     pub fn set_view(&mut self, view_proj: Mat4) {
+        self.view_projection = view_proj;
         self.queue.write_buffer(
             &self.camera_buffer,
             0,
@@ -562,6 +630,11 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         // wgpu 30 presents through the queue rather than `SurfaceTexture`.
         self.queue.present(frame);
+        if self.drew_column {
+            if let Some(started) = self.stream_start.take() {
+                log::info!("First visible column submitted/presented after {:.3} ms (display latency excluded)", started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         Ok(())
     }
 
@@ -696,16 +769,21 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             // Before the world arrives there is nothing to bind; the pass still
             // clears the colour and depth targets, which is the sky.
-            if let Some(geometry) = &self.geometry {
+            self.drew_column = false;
+            for geometry in self.geometry.iter().chain(self.columns.values()) {
+                if !geometry.bounds.in_frustum(self.view_projection) {
+                    continue;
+                }
                 pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
                 pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
+                self.drew_column |= geometry.index_count > 0;
             }
         }
 
         // The arm is drawn after the world, with the depth buffer cleared and
-        // depth writes off, so it is never hidden by a block the player is
-        // standing against.
+        // its own depth writes enabled, so world blocks cannot hide the arm
+        // and the arm's nearer faces still hide its farther faces.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hand pass"),
@@ -977,5 +1055,26 @@ mod tests {
         assert_eq!(bounds, WorldBounds::EMPTY);
         assert_eq!(bounds.center(), Vec3::ZERO);
         assert_eq!(bounds.radius(), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn column_bounds_are_culled_against_wgpu_clip_planes() {
+        let matrix = Mat4::perspective_rh(70_f32.to_radians(), 1.0, 0.1, 256.0);
+        let bounds = |min, max| WorldBounds { min, max };
+        assert!(bounds(Vec3::new(-1.0, -1.0, -10.0), Vec3::new(1.0, 1.0, -8.0)).in_frustum(matrix));
+        assert!(!bounds(Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, 1.0, 2.0)).in_frustum(matrix));
+        assert!(
+            !bounds(Vec3::new(100.0, -1.0, -10.0), Vec3::new(116.0, 1.0, -8.0)).in_frustum(matrix)
+        );
+        assert!(
+            !bounds(Vec3::new(-1.0, -1.0, -300.0), Vec3::new(1.0, 1.0, -280.0)).in_frustum(matrix)
+        );
+        // A box straddling the near plane is retained, not point-tested away.
+        assert!(bounds(Vec3::splat(-1.0), Vec3::splat(1.0)).in_frustum(matrix));
     }
 }

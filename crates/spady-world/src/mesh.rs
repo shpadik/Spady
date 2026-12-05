@@ -172,8 +172,8 @@ fn subchunk_origin(x: i32, z: i32, index: i8) -> Vec3 {
 /// The voxel grid and the quad buffer are both thousands of elements, and a
 /// world holds thousands of layers. Building them per layer spends more time on
 /// allocation and initialisation than on the meshing itself, so each meshing
-/// thread keeps one [`Scratch`] and reuses it for every layer it handles.
-struct Scratch {
+/// thread keeps one [`ColumnMesher`] and reuses it for every layer it handles.
+pub struct ColumnMesher {
     /// The padded 18x18x18 grid `block-mesh` walks.
     voxels: [VoxelCell; PaddedShape::SIZE as usize],
     /// The quads the greedy pass fills. Its per-face vectors keep their capacity
@@ -181,12 +181,38 @@ struct Scratch {
     quads: GreedyQuadsBuffer,
 }
 
-impl Scratch {
+impl ColumnMesher {
     fn new() -> Self {
         Self {
             voxels: [VoxelCell(AIR_BLOCK_ID); PaddedShape::SIZE as usize],
             quads: GreedyQuadsBuffer::new(PaddedShape::SIZE as usize),
         }
+    }
+}
+
+impl Default for ColumnMesher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ColumnMesher {
+    /// Appends every subchunk layer to one column buffer without intermediate
+    /// meshes or copies. Border faces deliberately match the legacy mesher.
+    #[must_use]
+    pub fn mesh(&mut self, chunks: &[ChunkData]) -> Mesh {
+        let mut out = Mesh::default();
+        for chunk in chunks {
+            for layer in &chunk.layers {
+                mesh_layer_into(
+                    layer,
+                    subchunk_origin(chunk.x, chunk.z, chunk.index),
+                    self,
+                    &mut out,
+                );
+            }
+        }
+        out
     }
 }
 
@@ -197,7 +223,7 @@ impl Scratch {
 #[must_use]
 pub fn mesh_layer(layer: &SubchunkLayer, origin: Vec3) -> Mesh {
     let mut mesh = Mesh::default();
-    mesh_layer_into(layer, origin, &mut Scratch::new(), &mut mesh);
+    mesh_layer_into(layer, origin, &mut ColumnMesher::new(), &mut mesh);
     mesh
 }
 
@@ -206,12 +232,19 @@ pub fn mesh_layer(layer: &SubchunkLayer, origin: Vec3) -> Mesh {
 /// Appending rather than returning a mesh of its own lets a whole subchunk's
 /// layers land in one buffer without being copied a second time. Indices are
 /// rebased as they are written, so they stay correct wherever the layer starts.
-fn mesh_layer_into(layer: &SubchunkLayer, origin: Vec3, scratch: &mut Scratch, out: &mut Mesh) {
-    if layer.block_grid.len() != BLOCKS_PER_SUBCHUNK {
+fn mesh_layer_into(
+    layer: &SubchunkLayer,
+    origin: Vec3,
+    scratch: &mut ColumnMesher,
+    out: &mut Mesh,
+) {
+    if layer.block_grid.len() != BLOCKS_PER_SUBCHUNK
+        || layer.block_grid.iter().all(|&id| id == AIR_BLOCK_ID)
+    {
         return;
     }
 
-    let Scratch { voxels, quads } = scratch;
+    let ColumnMesher { voxels, quads } = scratch;
     // A reused grid still holds the previous layer's blocks.
     voxels.fill(VoxelCell(AIR_BLOCK_ID));
     for x in 0..BLOCK_EXTENT {
@@ -271,11 +304,11 @@ fn mesh_layer_into(layer: &SubchunkLayer, origin: Vec3, scratch: &mut Scratch, o
 /// Meshes every layer of one subchunk into a single buffer.
 #[must_use]
 pub fn mesh_chunk(chunk: &ChunkData) -> ChunkMesh {
-    mesh_chunk_with(chunk, &mut Scratch::new())
+    mesh_chunk_with(chunk, &mut ColumnMesher::new())
 }
 
 /// Meshes one subchunk, reusing `scratch` for every one of its layers.
-fn mesh_chunk_with(chunk: &ChunkData, scratch: &mut Scratch) -> ChunkMesh {
+fn mesh_chunk_with(chunk: &ChunkData, scratch: &mut ColumnMesher) -> ChunkMesh {
     let origin = subchunk_origin(chunk.x, chunk.z, chunk.index);
     let mut mesh = Mesh::default();
     for layer in &chunk.layers {
@@ -341,7 +374,7 @@ fn mesh_all(chunks: &[ChunkData]) -> Vec<ChunkMesh> {
 
 /// Meshes a contiguous run of chunks with one set of scratch buffers.
 fn mesh_range(chunks: &[ChunkData]) -> Vec<ChunkMesh> {
-    let mut scratch = Scratch::new();
+    let mut scratch = ColumnMesher::new();
     chunks
         .iter()
         .map(|chunk| mesh_chunk_with(chunk, &mut scratch))
@@ -411,6 +444,50 @@ mod tests {
             plane_span_sum,
             "unexpected quad extent {span:?}"
         );
+    }
+
+    #[test]
+    fn column_geometry_matches_the_old_subchunk_meshes_exactly() {
+        let chunks: Vec<_> = [-4_i8, 0, 5]
+            .into_iter()
+            .map(|index| {
+                let mut grid = vec![AIR_BLOCK_ID; BLOCKS_PER_SUBCHUNK];
+                for (i, id) in grid.iter_mut().enumerate() {
+                    *id = if i % 13 == 0 {
+                        WATER_BLOCK_ID
+                    } else if i % 5 == 0 {
+                        1
+                    } else {
+                        AIR_BLOCK_ID
+                    };
+                }
+                ChunkData {
+                    x: -2,
+                    z: 3,
+                    index,
+                    layers: vec![SubchunkLayer {
+                        bits_per_index: 2,
+                        palette_type: 0,
+                        palette: Vec::new(),
+                        block_grid: grid,
+                    }],
+                }
+            })
+            .collect();
+        let mut expected = Mesh::default();
+        for chunk in &chunks {
+            let mesh = mesh_chunk(chunk).mesh;
+            let offset = expected.vertices.len() as u32;
+            expected.vertices.extend(mesh.vertices);
+            expected
+                .indices
+                .extend(mesh.indices.into_iter().map(|i| i + offset));
+        }
+        let mut mesher = ColumnMesher::default();
+        assert_eq!(mesher.mesh(&chunks), expected);
+        // A second call reuses scratch, without leaking old voxels/quads.
+        assert_eq!(mesher.mesh(&chunks), expected);
+        assert!(mesher.mesh(&[]).is_empty());
     }
 
     #[test]

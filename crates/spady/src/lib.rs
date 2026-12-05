@@ -3,17 +3,16 @@
 //!
 //! # Loading off the main thread
 //!
-//! Decoding a Bedrock world and meshing it takes 1.5 s for a small world and
-//! over 20 s for a large one. Doing that before the event loop starts leaves the
-//! app on a blank screen for the whole time, which on Android looks like a hang.
-//! So [`spawn_load`] does the work on a background thread and hands the finished
-//! [`WorldMesh`] back over a channel, while [`run`] starts the event loop
-//! immediately and draws the sky until the mesh arrives.
+//! [`spawn_load`] opens one read-only database off-thread and starts a bounded
+//! worker pool. Columns arrive nearest the saved player first, without a world
+//! scan; the app uploads them over successive frames and evicts distant terrain.
+//! [`spawn_full_load`] retains the full-world API for screenshots/tools, not play.
 
 pub mod hand;
 pub mod physics;
 pub mod player;
 pub mod render;
+pub mod streaming;
 
 mod app;
 // Immersive mode is an Android-only concern, and the JNI code needs the
@@ -59,6 +58,52 @@ pub fn init_logging() {
     logging::init();
 }
 
+/// An opened streaming world. Geometry arrives independently by column.
+pub struct StreamingWorld {
+    /// Bounded worker pool and main-thread residency bookkeeping.
+    pub streamer: streaming::Streamer,
+    /// Saved player position or the world spawn fallback.
+    pub spawn: [f32; 3],
+}
+
+/// Opens the first readable candidate off-thread, without scanning its chunks.
+/// The stream starts at the saved player immediately; errors are sent once.
+#[must_use]
+pub fn spawn_load<P>(candidates: Vec<P>) -> Receiver<Result<StreamingWorld, String>>
+where
+    P: AsRef<Path> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    let started = std::time::Instant::now();
+    if let Err(error) = thread::Builder::new()
+        .name("world-open".into())
+        .spawn(move || {
+            let mut last_error = "no world path candidates were provided".to_owned();
+            for candidate in candidates {
+                let path = candidate.as_ref();
+                log::info!("Opening streaming world {}", path.display());
+                match spady_world::WorldReader::open(path) {
+                    Ok(reader) => {
+                        let spawn = reader.spawn_position();
+                        let result = streaming::Streamer::new(reader, spawn, started)
+                            .map(|streamer| StreamingWorld { streamer, spawn });
+                        let _ = sender.send(result);
+                        return;
+                    }
+                    Err(error) => {
+                        last_error = format!("failed to open {}: {error}", path.display());
+                        log::error!("{last_error}");
+                    }
+                }
+            }
+            let _ = sender.send(Err(last_error));
+        })
+    {
+        log::error!("failed to start world opener: {error}");
+    }
+    receiver
+}
+
 /// Loads and meshes the first world that succeeds, on a background thread.
 ///
 /// Returns immediately. The receiver yields exactly one message: the mesh, or
@@ -67,7 +112,7 @@ pub fn init_logging() {
 /// external app directory is not always mounted) does not hide a world that is
 /// reachable another way.
 #[must_use]
-pub fn spawn_load<P>(candidates: Vec<P>) -> Receiver<Result<LoadedWorld, String>>
+pub fn spawn_full_load<P>(candidates: Vec<P>) -> Receiver<Result<LoadedWorld, String>>
 where
     P: AsRef<Path> + Send + 'static,
 {
@@ -167,7 +212,7 @@ fn load_and_mesh(path: &Path) -> Result<LoadedWorld, String> {
 ///
 /// Returns a message when the event loop cannot be run.
 pub fn run(
-    world: Receiver<Result<LoadedWorld, String>>,
+    world: Receiver<Result<StreamingWorld, String>>,
     event_loop: EventLoop<()>,
 ) -> Result<(), String> {
     let mut app = App::new(world);

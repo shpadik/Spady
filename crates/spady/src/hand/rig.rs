@@ -10,10 +10,12 @@
 //!
 //! # Units and space
 //!
-//! Model space is Bedrock's: sixteenths of a block, `+Y` up, `+Z` south (the way
-//! the model faces) and `+X` west, which is why the right arm's pivot has a
-//! negative `x`. [`UNIT`] converts to blocks; [`crate::hand::camera_from_model`]
-//! does the space conversion.
+//! Model space is Bedrock's authored geometry space: sixteenths of a block, `+Y`
+//! up, the model's front (its face texture) on the `-Z` side, and its right side
+//! towards `-X`, which is why the right arm's pivot has a negative `x`. That
+//! frame is a mirror image of the one the model is drawn in, and the mirror is
+//! applied once, by [`crate::hand::camera_from_model`]. [`UNIT`] converts to
+//! blocks.
 //!
 //! # Rotations
 //!
@@ -48,20 +50,21 @@ pub const TEXTURE_WIDTH: f32 = 64.0;
 /// The skin the arm's UVs point into, in pixels.
 pub const TEXTURE_HEIGHT: f32 = 64.0;
 
-/// Where the model's eye sits, in model units: the head bone's pivot. Bedrock
-/// puts the first-person camera there, and it is what places the whole model in
-/// front of the eye.
-pub const EYE: Vec3 = Vec3::new(0.0, 24.0, 0.0);
+/// How far the first-person actor's root is lifted, in blocks.
+///
+/// Bedrock draws the first-person rig in view space as a zero-yaw actor whose
+/// feet sit one eye height ([`crate::player::EYE_HEIGHT`]) below the camera,
+/// and then lifts that root by 1/128 of a block. Nothing else places the model.
+pub const FIRST_PERSON_LIFT: f32 = 1.0 / 128.0;
 
 /// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as a
 /// bone offset in model units.
 ///
-/// The animation file's own `y` is `-10`; drawn from this rig's eye that leaves
-/// the arm a quarter of a block too high. The `y` here is the animation's offset
-/// measured against Bedrock's own first-person screenshot, where it puts the
-/// arm's silhouette on the reference's to within a thousandth of the screen:
-/// `x` 0.668..0.809 against 0.669..0.808, `y` 0.777..0.999 against 0.779..0.999.
-pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -13.5, 12.0);
+/// These are the animation file's own numbers
+/// (`animation.player.first_person.empty_hand`), unchanged: they are authored
+/// for a model whose feet are one eye height below the camera, which is where
+/// [`crate::hand::camera_from_model`] puts it.
+pub const EMPTY_HAND_POSITION: Vec3 = Vec3::new(13.5, -10.0, 12.0);
 
 /// The `rightArm` rest pose of Bedrock's empty-hand first-person animation, as
 /// bone angles in radians and in the file's own `Z-Y-X` order.
@@ -141,21 +144,19 @@ impl Mesh {
 
         for part in &self.parts {
             let transform = view * rig.bone_transform(part.bone, pose);
+            // The transform is a rotation, a uniform scale and (for the model's
+            // mirrored frame) a reflection. Every one of those carries an
+            // outward normal to an outward normal, so the normal is simply the
+            // image of the stored one. Negating it for a mirrored transform, as
+            // a winding-derived normal would need, turns the arm inside out for
+            // the lighting.
             let linear = Mat3::from_mat4(transform);
-            // The model's mirrored frame reverses the sense of the faces, so a
-            // mirrored solid's outward normal is the negated image of the
-            // original one.
-            let flip = if transform.determinant() < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
             let run = part.first_vertex..part.first_vertex + part.vertex_count;
             for vertex in &mut out.vertices[run] {
                 vertex.position = transform
                     .transform_point3(Vec3::from(vertex.position))
                     .to_array();
-                let normal = linear * Vec3::from(vertex.normal) * flip;
+                let normal = linear * Vec3::from(vertex.normal);
                 vertex.normal = normal.normalize_or_zero().to_array();
             }
         }
@@ -236,18 +237,25 @@ impl Face {
         }
     }
 
-    /// The direction texture `u` grows along: the viewer's right, seen from
-    /// outside the face.
+    /// The direction texture `u` grows along, in model space.
+    ///
+    /// Once the model is drawn (through the mirror in
+    /// [`crate::hand::camera_from_model`]) this is the viewer's right, seen from
+    /// outside the face, so every face reads the right way round. Walking `u`
+    /// along the skin's strip goes right side, front, left side, back, and each
+    /// face's right edge is the next face's left edge.
     fn right(self) -> Vec3 {
         match self {
-            Self::North => Vec3::NEG_X,
-            Self::South => Vec3::X,
-            Self::West => Vec3::Z,
-            Self::East => Vec3::NEG_Z,
-            // Looking down on the top, the model's back (`+Z`) is up the
-            // texture, so `u` grows towards the model's west edge.
-            Self::Up => Vec3::NEG_X,
-            Self::Down => Vec3::X,
+            // The front: from the model's right side (`-X`) to its left.
+            Self::North => Vec3::X,
+            // The back: from the model's left side to its right.
+            Self::South => Vec3::NEG_X,
+            // The model's right side: from its back towards its front.
+            Self::West => Vec3::NEG_Z,
+            // The model's left side: from its front towards its back.
+            Self::East => Vec3::Z,
+            // Top and bottom run the same way as the front they sit above.
+            Self::Up | Self::Down => Vec3::X,
         }
     }
 
