@@ -86,6 +86,7 @@ pub struct Streamer {
     failed: HashSet<Column>,
     center: Column,
     radius: i32,
+    exact_radius: bool,
     /// Start includes database opening, not just worker time.
     pub started: Instant,
     remaining: usize,
@@ -115,6 +116,7 @@ impl Streamer {
             failed: HashSet::new(),
             center,
             radius: render_distance(),
+            exact_radius: false,
             started,
             remaining: 0,
             reported_radius: false,
@@ -233,7 +235,7 @@ impl Streamer {
             .resident
             .iter()
             .copied()
-            .filter(|&c| beyond_margin(c, center, self.radius))
+            .filter(|&c| self.outside(c, center))
             .collect();
         for c in &evicted {
             self.resident.remove(c);
@@ -242,6 +244,44 @@ impl Streamer {
             .retain(|&c| !beyond_margin(c, center, self.radius));
         self.reprioritize();
         evicted
+    }
+
+    fn outside(&self, column: Column, center: Column) -> bool {
+        if self.exact_radius {
+            distance(column, center) > i64::from(self.radius).pow(2)
+        } else {
+            beyond_margin(column, center, self.radius)
+        }
+    }
+
+    /// A benchmark has one canonical disk, without movement's retained outer
+    /// ring. Reject obsolete in-flight results as well, so earlier exploration
+    /// cannot change the measured workload. Returns GPU/collision evictions.
+    pub fn benchmark_radius(&mut self, center: Column, enabled: bool) -> Vec<Column> {
+        self.exact_radius = enabled;
+        self.center = center;
+        let evicted: Vec<_> = self
+            .resident
+            .iter()
+            .copied()
+            .filter(|&c| self.outside(c, center))
+            .collect();
+        for c in &evicted {
+            self.resident.remove(c);
+        }
+        let radius = self.radius;
+        self.failed
+            .retain(|&c| distance(c, center) <= i64::from(radius).pow(2));
+        self.reprioritize();
+        evicted
+    }
+
+    /// Includes empty columns and unconsumed worker results. A failed column
+    /// never counts as settled; the benchmark reports the failure explicitly.
+    pub fn benchmark_status(&self) -> (bool, bool, usize) {
+        let queue = self.shared.0.lock().unwrap();
+        let settled = self.remaining == 0 && queue.pending.is_empty() && queue.inflight.is_empty();
+        (settled, !self.failed.is_empty(), self.resident.len())
     }
 
     /// Returns at most one ready column. Residency is committed separately,
@@ -254,7 +294,7 @@ impl Streamer {
                 .unwrap()
                 .inflight
                 .remove(&message.column);
-            if beyond_margin(message.column, self.center, self.radius) {
+            if self.outside(message.column, self.center) {
                 continue;
             }
             match message.result {
@@ -346,5 +386,41 @@ mod tests {
         assert!(!beyond_margin((14, 0), (0, 0), 12));
         assert!(beyond_margin((15, 0), (0, 0), 12));
         assert!(beyond_margin((-15, 0), (0, 0), 12));
+    }
+
+    #[test]
+    fn benchmark_evicts_the_hysteresis_ring_and_waits_for_obsolete_workers() {
+        let (sender, receiver) = mpsc::channel();
+        let mut stream = Streamer {
+            shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            receiver: Some(receiver),
+            workers: Vec::new(),
+            resident: columns_in_radius((0, 0), 12).into_iter().collect(),
+            failed: HashSet::new(),
+            center: (0, 0),
+            radius: 12,
+            exact_radius: false,
+            started: Instant::now(),
+            remaining: 0,
+            reported_radius: true,
+            samples: Vec::new(),
+        };
+        stream.resident.insert((14, 0));
+        stream.shared.0.lock().unwrap().inflight.insert((-14, 0));
+        assert_eq!(stream.benchmark_radius((0, 0), true), vec![(14, 0)]);
+        assert_eq!(stream.resident.len(), 441);
+        assert!(!stream.benchmark_status().0);
+        sender
+            .send(Completed {
+                column: (-14, 0),
+                result: Err("obsolete".into()),
+            })
+            .unwrap();
+        assert!(stream.try_next().is_none());
+        assert_eq!(stream.benchmark_status(), (true, false, 441));
+        assert!(stream.outside((13, 0), (0, 0)));
+        stream.benchmark_radius((0, 0), false);
+        assert!(!stream.outside((13, 0), (0, 0)));
     }
 }

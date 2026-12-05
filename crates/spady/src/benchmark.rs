@@ -1,0 +1,446 @@
+//! Repeatable, on-device present-interval benchmark, independent of winit.
+//!
+//! No frame is trimmed, winsorized or replaced by the smoothed HUD counter.
+//! This measures the application's successful present cadence, including CPU
+//! work and present blocking, not GPU timestamps or physical display refresh.
+use std::time::Instant;
+
+use glam::Vec3;
+
+pub const SETTLE_SECONDS: f64 = 2.0;
+pub const WARMUP_SECONDS: f64 = 5.0;
+pub const TEST_SECONDS: f64 = 30.0;
+const MAX_WAIT_SECONDS: f64 = 180.0;
+const MAX_SAMPLES: usize = 1_000_000;
+
+/// Terrain submitted to the world pass, before GPU back-face/depth rejection.
+/// The arm and HUD are rendered but deliberately excluded from these counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawStats {
+    pub columns: u64,
+    pub triangles: u64,
+    pub vertices: u64,
+    pub vertex_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Settling,
+    Warmup,
+    Measuring,
+    Finished,
+}
+
+/// A bounded run. Wall-clock injection keeps transitions and statistics
+/// reproducible in tests, without shortening the shipping measurement.
+pub struct Benchmark {
+    pub phase: Phase,
+    pub anchor: Vec3,
+    pub result: Option<String>,
+    started: Instant,
+    quiet_since: Option<Instant>,
+    last_present: Option<Instant>,
+    samples: Vec<f64>,
+    totals: [u128; 4],
+    minimum: [u64; 4],
+    maximum: [u64; 4],
+    metadata: String,
+}
+
+impl Default for Benchmark {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Idle,
+            anchor: Vec3::ZERO,
+            result: None,
+            started: Instant::now(),
+            quiet_since: None,
+            last_present: None,
+            samples: Vec::new(),
+            totals: [0; 4],
+            minimum: [u64::MAX; 4],
+            maximum: [0; 4],
+            metadata: String::new(),
+        }
+    }
+}
+
+impl Benchmark {
+    pub fn active(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Settling | Phase::Warmup | Phase::Measuring
+        )
+    }
+
+    pub fn start(&mut self, now: Instant, anchor: Vec3) {
+        *self = Self {
+            phase: Phase::Settling,
+            anchor,
+            started: now,
+            // Reserve outside the timed run; grow only if genuinely needed.
+            samples: Vec::with_capacity(60_000),
+            ..Self::default()
+        };
+    }
+
+    /// Called before drawing. Any work arriving after settlement invalidates
+    /// the run rather than hiding its loading stalls from the result.
+    pub fn tick(&mut self, now: Instant, settled: bool, failed: bool) {
+        if !self.active() {
+            return;
+        }
+        if failed {
+            self.abort("column_load_failed");
+            return;
+        }
+        let elapsed = now.duration_since(self.started).as_secs_f64();
+        match self.phase {
+            Phase::Settling => {
+                if elapsed >= MAX_WAIT_SECONDS {
+                    self.abort("streaming_timeout");
+                } else if !settled {
+                    self.quiet_since = None;
+                } else if now
+                    .duration_since(*self.quiet_since.get_or_insert(now))
+                    .as_secs_f64()
+                    >= SETTLE_SECONDS
+                {
+                    self.phase = Phase::Warmup;
+                    self.started = now;
+                }
+            }
+            Phase::Warmup | Phase::Measuring if !settled => {
+                self.abort("streaming_changed_during_run");
+            }
+            Phase::Warmup if elapsed >= WARMUP_SECONDS => {
+                self.phase = Phase::Measuring;
+                self.started = now;
+                self.last_present = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Freeze metadata once the exact radius has been adopted, before timing.
+    pub fn set_metadata(&mut self, metadata: String) {
+        self.metadata = metadata;
+    }
+
+    /// Fixed-position panorama: warmup makes one full turn, then measurement
+    /// repeats it over thirty seconds. It never crosses a streaming boundary.
+    pub fn camera(&self, now: Instant) -> (Vec3, f32, f32) {
+        let duration = match self.phase {
+            Phase::Warmup => WARMUP_SECONDS,
+            Phase::Measuring => TEST_SECONDS,
+            _ => return (self.anchor, 0.0, -10_f32.to_radians()),
+        };
+        let fraction = (now.duration_since(self.started).as_secs_f64() / duration).min(1.0);
+        (
+            self.anchor,
+            fraction as f32 * std::f32::consts::TAU,
+            -10_f32.to_radians(),
+        )
+    }
+
+    pub fn status(&self, now: Instant) -> String {
+        let elapsed = now.duration_since(self.started).as_secs_f64();
+        match self.phase {
+            Phase::Settling => "WAITING FOR TERRAIN\n2s quiet required; 180s timeout".into(),
+            Phase::Warmup => format!(
+                "WARMUP {}s\nFixed spawn panorama",
+                (WARMUP_SECONDS - elapsed).max(0.0).ceil()
+            ),
+            Phase::Measuring => format!(
+                "MEASURING {}s\nKeep Spady foreground",
+                (TEST_SECONDS - elapsed).max(0.0).ceil()
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// Timestamp immediately after a successful queue present. The first
+    /// present is only a boundary: every following interval contributes once.
+    /// The final complete interval may cross thirty seconds; actual duration
+    /// is reported. No single-frame FPS averaging or tail-frame exclusion.
+    pub fn presented(&mut self, now: Instant, drawn: DrawStats) {
+        if self.phase != Phase::Measuring {
+            return;
+        }
+        let Some(previous) = self.last_present.replace(now) else {
+            self.started = now;
+            return;
+        };
+        if self.samples.len() == MAX_SAMPLES {
+            self.abort("sample_limit_exceeded");
+            return;
+        }
+        let ms = now.duration_since(previous).as_secs_f64() * 1000.0;
+        if ms <= 0.0 {
+            self.abort("nonpositive_present_interval");
+            return;
+        }
+        self.samples.push(ms);
+        let counts = [
+            drawn.columns,
+            drawn.triangles,
+            drawn.vertices,
+            drawn.vertex_bytes,
+        ];
+        for (i, count) in counts.into_iter().enumerate() {
+            self.totals[i] += u128::from(count);
+            self.minimum[i] = self.minimum[i].min(count);
+            self.maximum[i] = self.maximum[i].max(count);
+        }
+        if now.duration_since(self.started).as_secs_f64() >= TEST_SECONDS {
+            self.finish();
+        }
+    }
+
+    pub fn abort(&mut self, reason: &str) {
+        if self.active() {
+            self.phase = Phase::Finished;
+            self.result = Some(format!(
+                "SPADY_BENCHMARK_V1\nstatus=invalid\nreason={}\nNo FPS score. Retry in foreground.\n",
+                single_line(reason)
+            ));
+        }
+    }
+
+    fn finish(&mut self) {
+        let stats = FrameStats::from_samples(&self.samples).expect("at least one interval");
+        let mut text = format!(
+            "SPADY_BENCHMARK_V1\nstatus=complete\nprotocol=spawn-panorama-v1\n\
+             fps_average={:.3}\nfps_1pct_low={:.3}\nfps_0_1pct_low={:.3}\n\
+             frame_ms_median={:.3}\nframe_ms_p95={:.3}\nframe_ms_p99={:.3}\n\
+             frame_ms_min={:.3}\nframe_ms_max={:.3}\n\
+             measured_seconds={:.6}\nframe_intervals={}\n{}",
+            stats.average_fps,
+            stats.low_1,
+            stats.low_01,
+            stats.median,
+            stats.p95,
+            stats.p99,
+            stats.min,
+            stats.max,
+            stats.seconds,
+            self.samples.len(),
+            self.metadata,
+        );
+        for (i, name) in ["columns", "triangles", "vertices", "vertex_bytes"]
+            .into_iter()
+            .enumerate()
+        {
+            text.push_str(&format!(
+                "submitted_{name}_mean_min_max={:.3},{},{}\n",
+                self.totals[i] as f64 / self.samples.len() as f64,
+                self.minimum[i],
+                self.maximum[i],
+            ));
+        }
+        text.push_str(
+            "path=anchor fixed; yaw 0..360deg; pitch -10deg\n\
+             settle_quiet_s=2\nwarmup_s=5\ntarget_measure_s=30\n\
+             timing=CPU wall clock between successful presents\n\
+             lows=1000 / mean slowest ceil(N*pct) frame ms\n\
+             percentiles=nearest rank; median=middle pair mean\n\
+             workload=world before GPU culling; excludes arm/HUD\n\
+             includes=arm + HUD; uncapped raw intervals; no trimming\n\
+             caveat=not GPU timestamps or physical display FPS\n\
+             compare=same map/device/settings; cool phone; repeat 3x\n",
+        );
+        self.result = Some(text);
+        self.phase = Phase::Finished;
+    }
+}
+
+/// Stable descriptive statistics. Low-percent FPS is the reciprocal of the
+/// mean of the slowest ceil(N * fraction) intervals, not a percentile of FPS.
+#[derive(Debug)]
+pub struct FrameStats {
+    pub average_fps: f64,
+    pub low_1: f64,
+    pub low_01: f64,
+    pub median: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub min: f64,
+    pub max: f64,
+    pub seconds: f64,
+}
+
+impl FrameStats {
+    pub fn from_samples(samples: &[f64]) -> Option<Self> {
+        if samples.is_empty() || samples.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+            return None;
+        }
+        let sum: f64 = samples.iter().sum();
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let n = sorted.len();
+        let percentile = |p: usize| sorted[(n * p).div_ceil(100) - 1];
+        let low = |denominator: usize| {
+            let count = n.div_ceil(denominator);
+            1000.0 * count as f64 / sorted[n - count..].iter().sum::<f64>()
+        };
+        Some(Self {
+            average_fps: 1000.0 * n as f64 / sum,
+            low_1: low(100),
+            low_01: low(1000),
+            median: (sorted[(n - 1) / 2] + sorted[n / 2]) * 0.5,
+            p95: percentile(95),
+            p99: percentile(99),
+            min: sorted[0],
+            max: sorted[n - 1],
+            seconds: sum / 1000.0,
+        })
+    }
+}
+
+/// Keep adapter/device strings on one report line; never permit a driver
+/// string to inject misleading fields into the pasteable schema.
+pub fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    fn at(start: Instant, seconds: f64) -> Instant {
+        start + Duration::from_secs_f64(seconds)
+    }
+    #[test]
+    fn stats_use_total_time_not_mean_instantaneous_fps() {
+        let s = FrameStats::from_samples(&[1.0, 9.0]).unwrap();
+        assert_eq!(s.average_fps, 200.0);
+        assert_eq!(s.median, 5.0);
+        assert_eq!(s.p95, 9.0);
+        assert!((s.low_1 - 1000.0 / 9.0).abs() < 1e-9);
+        for bad in [
+            vec![],
+            vec![0.0],
+            vec![-1.0],
+            vec![f64::NAN],
+            vec![f64::INFINITY],
+        ] {
+            assert!(FrameStats::from_samples(&bad).is_none());
+        }
+    }
+    #[test]
+    fn tails_use_ceiling_and_do_not_trim_a_stall() {
+        let mut samples = vec![1.0; 1000];
+        samples[1000 - 1] = 101.0;
+        let s = FrameStats::from_samples(&samples).unwrap();
+        assert!((s.low_1 - 1000.0 * 10.0 / 110.0).abs() < 1e-8);
+        assert!((s.low_01 - 1000.0 / 101.0).abs() < 1e-8);
+        assert_eq!(s.p99, 1.0);
+        assert_eq!(s.max, 101.0);
+    }
+    #[test]
+    fn settle_resets_on_work_then_warmup_excludes_all_its_frames() {
+        let t = Instant::now();
+        let mut b = Benchmark::default();
+        b.start(t, Vec3::new(1.0, 2.0, 3.0));
+        b.tick(t, true, false);
+        b.tick(at(t, 1.0), false, false);
+        b.tick(at(t, 2.0), true, false);
+        b.tick(at(t, 3.9), true, false);
+        assert_eq!(b.phase, Phase::Settling);
+        b.tick(at(t, 4.0), true, false);
+        assert_eq!(b.phase, Phase::Warmup);
+        b.presented(at(t, 5.0), DrawStats::default());
+        assert!(b.samples.is_empty());
+        b.tick(at(t, 9.0), true, false);
+        assert_eq!(b.phase, Phase::Measuring);
+        b.presented(at(t, 9.0), DrawStats::default());
+        b.presented(at(t, 10.0), DrawStats::default());
+        b.presented(at(t, 39.0), DrawStats::default());
+        assert_eq!(b.samples, vec![1000.0, 29_000.0]);
+        let result = b.result.as_ref().unwrap();
+        assert!(result.contains("measured_seconds=30.000000"));
+        assert!(result.contains("frame_intervals=2"));
+        assert!(result.contains("status=complete"));
+    }
+    #[test]
+    fn failures_and_timeouts_never_emit_an_fps_score() {
+        let t = Instant::now();
+        for (seconds, settled, failed) in [(180.0, false, false), (0.0, true, true)] {
+            let mut b = Benchmark::default();
+            b.start(t, Vec3::ZERO);
+            b.tick(at(t, seconds), settled, failed);
+            assert!(b.result.as_ref().unwrap().contains("status=invalid"));
+            assert!(!b.result.as_ref().unwrap().contains("fps_average="));
+        }
+        let mut b = Benchmark::default();
+        b.start(t, Vec3::ZERO);
+        b.tick(t, true, false);
+        b.tick(at(t, 2.0), true, false);
+        b.tick(at(t, 3.0), false, false);
+        assert!(b.result.as_ref().unwrap().contains("streaming_changed"));
+    }
+    #[test]
+    fn camera_is_fixed_and_resets_to_same_heading_at_measurement() {
+        let t = Instant::now();
+        let mut b = Benchmark::default();
+        let anchor = Vec3::new(-10.0, 60.0, 99.0);
+        b.start(t, anchor);
+        b.tick(t, true, false);
+        b.tick(at(t, 2.0), true, false);
+        assert_eq!(
+            b.camera(at(t, 4.5)),
+            (anchor, std::f32::consts::PI, -10_f32.to_radians())
+        );
+        b.tick(at(t, 7.0), true, false);
+        assert_eq!(b.camera(at(t, 7.0)).1, 0.0);
+        assert_eq!(single_line("GPU\nstatus=cheat"), "GPU?status=cheat");
+    }
+    #[test]
+    fn identical_runs_have_identical_complete_pasteable_reports() {
+        let t = Instant::now();
+        let run = || {
+            let mut b = Benchmark::default();
+            b.start(t, Vec3::ZERO);
+            b.set_metadata("device=fixture\nbuild_commit=fixture\n".into());
+            b.tick(t, true, false);
+            b.tick(at(t, 2.0), true, false);
+            b.tick(at(t, 7.0), true, false);
+            let drawn = DrawStats {
+                columns: 2,
+                triangles: 12,
+                vertices: 24,
+                vertex_bytes: 192,
+            };
+            for i in 0..=3000 {
+                b.presented(at(t, 7.0 + i as f64 / 100.0), drawn);
+            }
+            b.result.unwrap()
+        };
+        let result = run();
+        assert_eq!(result, run());
+        for required in [
+            "SPADY_BENCHMARK_V1\nstatus=complete",
+            "fps_average=100.000",
+            "fps_1pct_low=100.000",
+            "fps_0_1pct_low=100.000",
+            "frame_ms_p99=10.000",
+            "frame_intervals=3000",
+            "device=fixture",
+            "build_commit=fixture",
+            "submitted_triangles_mean_min_max=12.000,12,12",
+            "submitted_vertex_bytes_mean_min_max=192.000,192,192",
+        ] {
+            assert!(result.contains(required), "{required}");
+        }
+    }
+}

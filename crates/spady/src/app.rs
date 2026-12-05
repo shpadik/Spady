@@ -53,9 +53,11 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::benchmark::{single_line, Benchmark, Phase};
 use crate::hand::{hand_projection, HandAssets, HandPose, Swing, Walk};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
+use crate::render::benchmark_ui::{self, Action, Overlay};
 use crate::render::{Renderer, WorldBounds};
 use crate::streaming::Streamer;
 use crate::StreamingWorld;
@@ -157,6 +159,14 @@ struct KeyState {
 
 /// Geometry and the window-side state that draws it.
 pub(crate) struct App {
+    benchmark: Benchmark,
+    benchmark_origin: Option<Vec3>,
+    benchmark_saved: Option<Player>,
+    benchmark_page: usize,
+    benchmark_notice: String,
+    cursor: (f64, f64),
+    #[cfg(target_os = "android")]
+    android_app: Option<winit::platform::android::activity::AndroidApp>,
     /// The world being loaded, until the loader sends its single message.
     world: Option<Receiver<Result<StreamingWorld, String>>>,
     streamer: Option<Streamer>,
@@ -196,6 +206,14 @@ impl App {
         let body = Body::new(PLACEHOLDER_POSITION);
         let eye = body.eye_position();
         Self {
+            benchmark: Benchmark::default(),
+            benchmark_origin: None,
+            benchmark_saved: None,
+            benchmark_page: 0,
+            benchmark_notice: String::new(),
+            cursor: (0.0, 0.0),
+            #[cfg(target_os = "android")]
+            android_app: None,
             world: Some(world),
             streamer: None,
             spawn_pending: None,
@@ -288,6 +306,14 @@ impl App {
             (self.body.feet.x.floor() as i32).div_euclid(16),
             (self.body.feet.z.floor() as i32).div_euclid(16),
         );
+        let center = if self.benchmark.active() {
+            (
+                (self.benchmark.anchor.x.floor() as i32).div_euclid(16),
+                (self.benchmark.anchor.z.floor() as i32).div_euclid(16),
+            )
+        } else {
+            center
+        };
         for column in streamer.update(center) {
             self.collision.remove_column(column);
             if let Some(renderer) = &mut self.renderer {
@@ -324,6 +350,7 @@ impl App {
                     self.previous_position = self.player.position;
                     self.accumulator = 0.0;
                     self.spawn_pending = None;
+                    self.benchmark_origin = Some(self.player.position);
                     log::info!("Snapped streaming spawn to {:?}", feet);
                 }
             }
@@ -407,6 +434,204 @@ impl App {
         self.upload_camera();
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn set_android_app(&mut self, app: winit::platform::android::activity::AndroidApp) {
+        self.android_app = Some(app);
+    }
+
+    fn benchmark_overlay(&self) -> Overlay {
+        if self.benchmark.active() {
+            Overlay::Running(self.benchmark.status(Instant::now()))
+        } else if let Some(text) = &self.benchmark.result {
+            Overlay::Report {
+                text: text.clone(),
+                page: self.benchmark_page,
+                notice: self.benchmark_notice.clone(),
+            }
+        } else if self.benchmark_origin.is_some() {
+            Overlay::Button
+        } else {
+            Overlay::Hidden
+        }
+    }
+
+    fn start_benchmark(&mut self) {
+        let Some(anchor) = self.benchmark_origin else {
+            return;
+        };
+        if self.benchmark.active() || !self.renderer.as_ref().is_some_and(Renderer::is_ready) {
+            return;
+        }
+        self.benchmark_saved = Some(self.player);
+        self.benchmark.start(Instant::now(), anchor);
+        self.benchmark_page = 0;
+        self.benchmark_notice.clear();
+        self.clear_input();
+        self.swing = Swing::default();
+        self.walk = Walk::default();
+        let center = (
+            (anchor.x.floor() as i32).div_euclid(16),
+            (anchor.z.floor() as i32).div_euclid(16),
+        );
+        if let Some(streamer) = &mut self.streamer {
+            for column in streamer.benchmark_radius(center, true) {
+                self.collision.remove_column(column);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.remove_column(column);
+                }
+            }
+        }
+    }
+
+    fn clear_input(&mut self) {
+        self.keys = KeyState::default();
+        self.look_touch = None;
+        self.move_touch = None;
+        self.jump_requested = false;
+        self.attack_requested = false;
+        self.accumulator = 0.0;
+    }
+
+    fn copy_benchmark(&mut self) {
+        let Some(report) = self.benchmark.result.as_ref() else {
+            return;
+        };
+        crate::clipboard::log_report(report);
+        #[cfg(target_os = "android")]
+        let copied = self
+            .android_app
+            .as_ref()
+            .ok_or_else(|| "Clipboard unavailable; see logcat".to_owned())
+            .and_then(|app| crate::clipboard::copy(app, report));
+        #[cfg(not(target_os = "android"))]
+        let copied = crate::clipboard::copy(report);
+        self.benchmark_notice = match copied {
+            Ok(()) => "Copied; also logged".into(),
+            Err(error) => {
+                log::warn!("{error}");
+                if cfg!(target_os = "android") {
+                    "Copy failed; logcat".into()
+                } else {
+                    "Copy failed; log".into()
+                }
+            }
+        };
+    }
+
+    fn finish_benchmark(&mut self) {
+        let Some(saved) = self.benchmark_saved.take() else {
+            return;
+        };
+        self.player = saved;
+        self.previous_position = self.body.eye_position();
+        self.clear_input();
+        let center = (
+            (self.body.feet.x.floor() as i32).div_euclid(16),
+            (self.body.feet.z.floor() as i32).div_euclid(16),
+        );
+        if let Some(streamer) = &mut self.streamer {
+            for column in streamer.benchmark_radius(center, false) {
+                self.collision.remove_column(column);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.remove_column(column);
+                }
+            }
+        }
+        self.copy_benchmark();
+        self.upload_camera();
+    }
+
+    fn update_benchmark(&mut self, now: Instant) {
+        if self.benchmark.active() {
+            let (settled, failed, resident) = self
+                .streamer
+                .as_ref()
+                .map_or((false, true, 0), Streamer::benchmark_status);
+            let before = self.benchmark.phase;
+            self.benchmark.tick(now, settled, failed);
+            if before == Phase::Settling && self.benchmark.phase == Phase::Warmup {
+                #[cfg(target_os = "android")]
+                let device = self.android_app.as_ref().map_or_else(
+                    || "Android (model unavailable)".into(),
+                    crate::clipboard::device,
+                );
+                #[cfg(not(target_os = "android"))]
+                let device = crate::clipboard::device();
+                let anchor = self.benchmark.anchor;
+                let renderer = self.renderer.as_ref().unwrap();
+                self.benchmark.set_metadata(format!(
+                    "device={}\nplatform={}\nspady_version={}\nbuild_commit={}\n\
+                     build_profile={}\nbuild_opt_level={}\n\
+                     anchor_eye={:.3},{:.3},{:.3}\nresident_columns_including_air={}\n{}",
+                    single_line(&device),
+                    env!("SPADY_BUILD_TARGET"),
+                    env!("CARGO_PKG_VERSION"),
+                    env!("SPADY_BUILD_COMMIT"),
+                    env!("SPADY_BUILD_PROFILE"),
+                    env!("SPADY_BUILD_OPT_LEVEL"),
+                    anchor.x,
+                    anchor.y,
+                    anchor.z,
+                    resident,
+                    renderer.benchmark_metadata(),
+                ));
+            }
+            if self.benchmark.active() {
+                let (position, yaw, pitch) = self.benchmark.camera(now);
+                self.player = Player {
+                    position,
+                    yaw,
+                    pitch,
+                };
+                self.upload_camera();
+            }
+        }
+        if !self.benchmark.active() {
+            self.finish_benchmark();
+        }
+        let overlay = self.benchmark_overlay();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_benchmark_overlay(overlay);
+        }
+    }
+
+    /// UI presses never leak into the look/jump/attack gesture handlers.
+    fn benchmark_click(&mut self, position: (f64, f64)) -> bool {
+        let overlay = self.benchmark_overlay();
+        let modal = self.benchmark.active() || self.benchmark.result.is_some();
+        let Some(window) = &self.window else {
+            return modal;
+        };
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let action = benchmark_ui::action_at(
+            &overlay,
+            size.width,
+            size.height,
+            scale,
+            position.0,
+            position.1,
+        );
+        match action {
+            Some(Action::Start) => self.start_benchmark(),
+            Some(Action::Cancel) => self.benchmark.abort("cancelled_by_user"),
+            Some(Action::Copy) => self.copy_benchmark(),
+            Some(Action::Previous) => self.benchmark_page = self.benchmark_page.saturating_sub(1),
+            Some(Action::Next) => {
+                if let Some(text) = &self.benchmark.result {
+                    self.benchmark_page = (self.benchmark_page + 1)
+                        .min(benchmark_ui::page_count(text, size.width, size.height, scale) - 1);
+                }
+            }
+            Some(Action::Close) => {
+                self.benchmark = Benchmark::default();
+                self.clear_input();
+            }
+            None => {}
+        }
+        modal || action.is_some()
+    }
+
     /// Writes the current view-projection for the window's size.
     fn upload_camera(&mut self) {
         let Some(window) = &self.window else {
@@ -437,6 +662,12 @@ impl App {
     /// finger that started it.
     fn touch(&mut self, touch: Touch) {
         let position = (touch.location.x, touch.location.y);
+        if touch.phase == TouchPhase::Started && self.benchmark_click(position) {
+            return;
+        }
+        if self.benchmark.active() || self.benchmark.result.is_some() {
+            return;
+        }
         match touch.phase {
             TouchPhase::Started => {
                 // The halves are split by the window, not the surface: a touch
@@ -501,6 +732,13 @@ impl App {
         let PhysicalKey::Code(code) = key else {
             return;
         };
+        if code == KeyCode::KeyB && pressed && !repeat && self.benchmark.result.is_none() {
+            self.start_benchmark();
+            return;
+        }
+        if self.benchmark.active() || self.benchmark.result.is_some() {
+            return;
+        }
         match code {
             KeyCode::KeyW => self.keys.forward = pressed,
             KeyCode::KeyS => self.keys.back = pressed,
@@ -595,6 +833,7 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         if let Some(renderer) = &mut self.renderer {
             renderer.resize(size);
+            renderer.set_benchmark_scale_factor(window.scale_factor() as f32);
         }
         // The surface starts with whatever the uniform held, which is not this
         // player yet, so write it before the first frame.
@@ -605,6 +844,8 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.benchmark.abort("app_suspended");
+        self.finish_benchmark();
         // Android destroys the native window after this, so the surface must go
         // first. Without this the app crashes when backgrounded or locked.
         if let Some(renderer) = &mut self.renderer {
@@ -629,29 +870,65 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
-                    event_loop.exit();
+                    if self.benchmark.active() {
+                        self.benchmark.abort("cancelled_by_user");
+                    } else if self.benchmark.result.is_some() {
+                        self.benchmark = Benchmark::default();
+                        self.clear_input();
+                    } else {
+                        event_loop.exit();
+                    }
                 }
                 self.key(event.physical_key, pressed, event.repeat);
             }
             WindowEvent::Touch(touch) => self.touch(touch),
             // The desktop equivalent of a tap, so the swing can be tried
             // without a touch screen.
+            WindowEvent::CursorMoved { position, .. } => self.cursor = (position.x, position.y),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => self.attack_requested = true,
+            } => {
+                if !self.benchmark_click(self.cursor) {
+                    self.attack_requested = true;
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
+                self.benchmark.abort("window_not_foreground");
+                self.clear_input();
+            }
             WindowEvent::Resized(size) => {
+                self.benchmark.abort("resolution_changed");
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
                 }
                 self.upload_camera_for(size.width, size.height);
             }
-            WindowEvent::RedrawRequested => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.benchmark.abort("display_density_changed");
                 if let Some(renderer) = &mut self.renderer {
+                    renderer.set_benchmark_scale_factor(scale_factor as f32);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let mut presentation = None;
+                if let Some(renderer) = &mut self.renderer {
+                    let before = renderer.presented_frames();
                     if let Err(error) = renderer.render() {
                         log::error!("rendering stopped: {error}");
                         event_loop.exit();
+                    }
+                    presentation = Some((
+                        renderer.presented_frames() != before,
+                        renderer.last_draw_stats(),
+                    ));
+                }
+                if let Some((presented, stats)) = presentation {
+                    if presented {
+                        self.benchmark.presented(Instant::now(), stats);
+                    } else if matches!(self.benchmark.phase, Phase::Warmup | Phase::Measuring) {
+                        self.benchmark.abort("surface_present_skipped");
                     }
                 }
             }
@@ -667,7 +944,9 @@ impl ApplicationHandler for App {
     ) {
         // Desktop mouse-look. Android sends touches instead, and never this.
         if let DeviceEvent::MouseMotion { delta } = event {
-            self.player.look(delta.0 as f32, delta.1 as f32);
+            if !self.benchmark.active() && self.benchmark.result.is_none() {
+                self.player.look(delta.0 as f32, delta.1 as f32);
+            }
         }
     }
 
@@ -678,7 +957,12 @@ impl ApplicationHandler for App {
 
         self.poll_world();
         self.poll_columns();
-        self.advance(dt.min(MAX_FRAME_SECONDS));
+        // Benchmark physics/input are frozen; timestamps remain uncapped.
+        // A result panel also stays still until it is closed.
+        if !self.benchmark.active() && self.benchmark.result.is_none() {
+            self.advance(dt.min(MAX_FRAME_SECONDS));
+        }
+        self.update_benchmark(now);
 
         // Smoothed so the number is readable rather than flickering every frame.
         let instant = if dt > 0.0 { 1.0 / dt } else { 0.0 };
