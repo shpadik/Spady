@@ -42,6 +42,7 @@ mod hand;
 mod hud;
 mod scale;
 pub mod terrain_batches;
+mod ui;
 mod vertex_arena;
 use vertex_arena::{VertexAllocation, VertexArena};
 
@@ -888,6 +889,24 @@ impl Renderer {
     pub fn set_benchmark_overlay(&mut self, overlay: benchmark_ui::Overlay) {
         self.hud.panel.overlay = overlay;
     }
+    /// Uploads the game UI's sprite atlas; call again to switch packs.
+    pub fn set_ui_atlas(&mut self, image: &crate::ui::sprites::Image) {
+        self.hud.ui.set_atlas(&self.device, &self.queue, image);
+    }
+
+    /// Replaces the game UI's triangles. Only call when they changed: the
+    /// upload is skipped on every other frame. The game UI brings its own
+    /// crosshair, so the plain one is dropped from then on.
+    pub fn set_ui(&mut self, mesh: &crate::ui::UiMesh) {
+        self.hud.crosshair = false;
+        self.hud.ui.set_vertices(&self.device, &self.queue, mesh);
+    }
+
+    /// Puts a block in the first-person hand, or empties it.
+    pub fn set_held_block(&mut self, id: Option<u16>) {
+        self.hand.set_held(id);
+    }
+
     pub fn set_benchmark_scale_factor(&mut self, scale: f32) {
         self.hud.panel.scale = scale;
     }

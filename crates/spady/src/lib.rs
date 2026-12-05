@@ -15,6 +15,7 @@ pub mod player;
 pub mod render;
 pub mod streaming;
 pub mod sweep;
+pub mod ui;
 
 mod app;
 mod live_fps;

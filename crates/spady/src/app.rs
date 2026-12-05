@@ -12,14 +12,20 @@
 //!
 //! # Input
 //!
-//! Touch and keyboard/mouse both feed the same [`Body`]:
+//! Touch and keyboard/mouse both go through [`crate::ui`]'s action layer and
+//! feed the same [`Body`]:
 //!
-//! * a touch starting on the right half of the window looks around, using the
-//!   movement since the previous event, and a quick tap there jumps;
-//! * a touch starting on the left half is a virtual joystick, measured from
-//!   where it landed, and pushing it to its edge sprints;
-//! * on the desktop, `WASD` moves, `Space` jumps, `Shift` sprints, and raw mouse
-//!   motion looks.
+//! * Bedrock's touch HUD: a joystick bottom-left with jump, sneak, sprint,
+//!   attack and use buttons on the right (or, chosen in Settings, the D-pad:
+//!   forward/back/left/right, forward diagonals while forward is held,
+//!   double-tap forward to sprint, centre toggles sneak), the menu button at
+//!   the top and a hotbar whose `...` cell opens the Classic or Pocket
+//!   inventory;
+//! * a touch anywhere else looks around, and a quick tap there swings the arm;
+//! * on the desktop, `WASD` moves, `Space` jumps, `Shift` sneaks, `Ctrl`
+//!   sprints, `1`-`9` and the wheel pick a hotbar slot, `E` opens the
+//!   inventory, `Esc` pauses, and raw mouse motion looks. Clicks press the
+//!   same on-screen controls a finger does.
 //!
 //! # Tick rate
 //!
@@ -45,9 +51,10 @@ use std::time::{Duration, Instant};
 use glam::{Vec2, Vec3};
 use spady_world::{MeshVertex, WorldMesh};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, Touch, TouchPhase,
+    WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -61,6 +68,13 @@ use crate::render::benchmark_ui::{self, Action, Overlay};
 use crate::render::{Renderer, WorldBounds};
 use crate::streaming::Streamer;
 use crate::sweep::{self, SweepReport, SweepSettings};
+use crate::ui::input::{default_key, Action as InputAction};
+use crate::ui::layout::Layout;
+use crate::ui::{GameUi, Request, TouchOutcome};
+
+/// The pointer id a mouse uses on the touch controls; real touch ids are
+/// small platform counters.
+const MOUSE_POINTER: u64 = u64::MAX;
 
 struct SweepState {
     report: SweepReport,
@@ -84,15 +98,7 @@ const MAX_FRAME_SECONDS: f32 = 1.0;
 /// long stall cannot spiral into an ever-growing catch-up.
 const MAX_TICKS_PER_FRAME: u32 = 4;
 
-/// Drag distance, in physical pixels, at which the left-hand joystick reaches
-/// full speed.
-const JOYSTICK_RADIUS: f64 = 120.0;
-
-/// Joystick deflection at which the player sprints, as a fraction of full
-/// travel. Keyboard `W` alone is exactly 1.0.
-const SPRINT_INPUT: f32 = 0.95;
-
-/// Longest press, in milliseconds, that still counts as a tap for jumping.
+/// Longest press, in milliseconds, that still counts as a tap for attacking.
 const TAP_MILLIS: u128 = 250;
 
 /// How far a touch may travel, in pixels, and still count as a tap.
@@ -130,8 +136,8 @@ pub fn flatten(mesh: &mut WorldMesh) -> (Vec<MeshVertex>, Vec<u32>) {
 
 /// A touch that is dragging the camera around.
 ///
-/// It is also a jump button: a press that ends quickly without travelling far
-/// is a tap, which is how a phone asks to jump without an on-screen button.
+/// A press that ends quickly without travelling far is a tap, which swings
+/// the arm as Bedrock's tap-to-interact does.
 struct LookTouch {
     id: u64,
     last: (f64, f64),
@@ -146,23 +152,6 @@ impl LookTouch {
         let dy = position.1 - self.start.1;
         dx.hypot(dy) <= TAP_PIXELS && self.started.elapsed().as_millis() <= TAP_MILLIS
     }
-}
-
-/// A touch that is acting as the movement joystick.
-struct MoveTouch {
-    id: u64,
-    origin: (f64, f64),
-    current: (f64, f64),
-}
-
-/// Keyboard movement state, held between press and release events.
-#[derive(Default)]
-struct KeyState {
-    forward: bool,
-    back: bool,
-    left: bool,
-    right: bool,
-    sprint: bool,
 }
 
 /// Geometry and the window-side state that draws it.
@@ -184,9 +173,12 @@ pub(crate) struct App {
     body: Body,
     /// Solid blocks of the loaded world; empty until it arrives.
     collision: Collision,
-    keys: KeyState,
+    /// Touch controls, hotbar, inventory and pause screens.
+    ui: GameUi,
+    /// What the renderer last got from `ui`: geometry key, atlas revision.
+    ui_uploaded: Option<(u64, u32, u32)>,
+    ui_atlas_uploaded: u64,
     look_touch: Option<LookTouch>,
-    move_touch: Option<MoveTouch>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     /// Work since the previous successful present; event-loop time is excluded.
@@ -207,8 +199,6 @@ pub(crate) struct App {
     walk: Walk,
     /// Leftover time that has not yet become a whole tick.
     accumulator: f32,
-    /// A jump press that has not been consumed by a tick yet.
-    jump_requested: bool,
     /// A tap that should swing the arm on the next frame.
     attack_requested: bool,
     /// When the previous frame started, for the tick accumulator.
@@ -238,9 +228,10 @@ impl App {
             player: Player::new(eye),
             body,
             collision: Collision::streaming(),
-            keys: KeyState::default(),
+            ui: GameUi::default(),
+            ui_uploaded: None,
+            ui_atlas_uploaded: 0,
             look_touch: None,
-            move_touch: None,
             window: None,
             renderer: None,
             pending_cpu: CpuPhases::default(),
@@ -258,7 +249,6 @@ impl App {
             swing: Swing::default(),
             walk: Walk::default(),
             accumulator: 0.0,
-            jump_requested: false,
             attack_requested: false,
             last_frame: Instant::now(),
             live_fps: crate::live_fps::LiveFps::default(),
@@ -392,35 +382,6 @@ impl App {
         upload_ms
     }
 
-    /// Movement input for this tick as `(forward, strafe)`, each -1..=1.
-    ///
-    /// Keyboard and joystick add together; the body clamps the combined length,
-    /// so holding both is no faster than either alone.
-    fn movement_input(&self) -> (f32, f32) {
-        let mut forward = 0.0;
-        let mut strafe = 0.0;
-        if self.keys.forward {
-            forward += 1.0;
-        }
-        if self.keys.back {
-            forward -= 1.0;
-        }
-        if self.keys.right {
-            strafe += 1.0;
-        }
-        if self.keys.left {
-            strafe -= 1.0;
-        }
-        if let Some(touch) = &self.move_touch {
-            let dx = (touch.current.0 - touch.origin.0) / JOYSTICK_RADIUS;
-            // Screen y grows downwards, and pushing up should move forward.
-            let dy = (touch.current.1 - touch.origin.1) / JOYSTICK_RADIUS;
-            strafe += (dx as f32).clamp(-1.0, 1.0);
-            forward += (-dy as f32).clamp(-1.0, 1.0);
-        }
-        (forward, strafe)
-    }
-
     /// Advances the simulation by `dt` seconds, in whole Bedrock ticks.
     ///
     /// Any time left over stays in the accumulator for the next frame, which is
@@ -429,9 +390,10 @@ impl App {
     fn advance(&mut self, dt: f32) {
         self.accumulator = (self.accumulator + dt).clamp(0.0, MAX_FRAME_SECONDS);
 
-        let (forward, strafe) = self.movement_input();
+        let (forward, strafe) = self.ui.controls.movement();
         let input = Vec2::new(strafe, forward);
-        let sprinting = self.keys.sprint || input.length() >= SPRINT_INPUT;
+        let sprinting = self.ui.controls.sprinting();
+        self.body.sneaking = self.ui.controls.sneaking();
 
         // The swing runs on wall-clock time rather than on ticks: it should look
         // the same at 30 FPS and at 240, and it is not part of the simulation.
@@ -446,7 +408,7 @@ impl App {
             // Remember where the eyes were before this tick, so the camera can
             // be drawn between the two tick states below.
             self.previous_position = self.body.eye_position();
-            let jump = std::mem::take(&mut self.jump_requested);
+            let jump = self.ui.controls.take_jump();
             self.body
                 .tick(&self.player, input, jump, sprinting, &self.collision);
             // The arm rides the camera's walk bob, which follows the movement
@@ -497,9 +459,8 @@ impl App {
                 page: self.benchmark_page,
                 notice: self.benchmark_notice.clone(),
             }
-        } else if self.benchmark_origin.is_some() {
-            Overlay::Button
         } else {
+            // FPS TEST and SWEEP live in the pause menu now.
             Overlay::Hidden
         }
     }
@@ -539,10 +500,8 @@ impl App {
     }
 
     fn clear_input(&mut self) {
-        self.keys = KeyState::default();
+        self.ui.clear_input();
         self.look_touch = None;
-        self.move_touch = None;
-        self.jump_requested = false;
         self.attack_requested = false;
         self.accumulator = 0.0;
     }
@@ -893,29 +852,45 @@ impl App {
         }
     }
 
+    fn layout(&self) -> Layout {
+        let size = self
+            .window
+            .as_ref()
+            .map_or(PhysicalSize::new(1, 1), |window| window.inner_size());
+        Layout::new(size.width, size.height)
+    }
+
+    /// Carries out what a UI button asked for.
+    fn request(&mut self, request: Request, event_loop: &ActiveEventLoop) {
+        match request {
+            Request::StartBenchmark => self.start_benchmark(),
+            Request::StartSweep => self.start_sweep(),
+            Request::Quit => event_loop.exit(),
+            Request::Attack | Request::Use => self.attack_requested = true,
+        }
+    }
+
     /// Handles a touch press, drag, or release.
     ///
-    /// Only one touch per half is tracked: a third finger landing on a half that
-    /// is already in use is ignored rather than stealing the gesture from the
-    /// finger that started it.
-    fn touch(&mut self, touch: Touch) {
+    /// The UI sees every touch first; whatever lands on no control looks
+    /// around. One finger looks at a time: another finger landing off the
+    /// controls is ignored rather than stealing the gesture.
+    fn touch(&mut self, touch: Touch) -> Option<Request> {
         let position = (touch.location.x, touch.location.y);
         if touch.phase == TouchPhase::Started && self.benchmark_click(position) {
-            return;
+            return None;
         }
         if self.benchmark.active() || self.benchmark.result.is_some() {
-            return;
+            return None;
         }
+        let layout = self.layout();
+        let (x, y) = (position.0 as f32, position.1 as f32);
         match touch.phase {
-            TouchPhase::Started => {
-                // The halves are split by the window, not the surface: a touch
-                // has no surface, and the window is what the user sees.
-                let width = self
-                    .window
-                    .as_ref()
-                    .map_or(0.0, |window| f64::from(window.inner_size().width));
-                if position.0 >= width * 0.5 {
-                    if self.look_touch.is_none() {
+            TouchPhase::Started => match self.ui.touch_start(touch.id, x, y, &layout) {
+                TouchOutcome::Request(request) => return Some(request),
+                TouchOutcome::Handled => {}
+                TouchOutcome::Unhandled => {
+                    if self.look_touch.is_none() && !self.ui.blocks_world() {
                         self.look_touch = Some(LookTouch {
                             id: touch.id,
                             last: position,
@@ -923,71 +898,75 @@ impl App {
                             started: Instant::now(),
                         });
                     }
-                } else if self.move_touch.is_none() {
-                    self.move_touch = Some(MoveTouch {
-                        id: touch.id,
-                        origin: position,
-                        current: position,
-                    });
                 }
-            }
+            },
             TouchPhase::Moved => {
-                // Check the id first: with two fingers down, the other finger's
-                // move must still reach the joystick.
-                if self.look_touch.as_ref().is_some_and(|t| t.id == touch.id) {
-                    if let Some(look) = &mut self.look_touch {
+                if self.ui.touch_move(touch.id, x, y, &layout) {
+                    return None;
+                }
+                if let Some(look) = &mut self.look_touch {
+                    if look.id == touch.id {
                         let dx = (position.0 - look.last.0) as f32;
                         let dy = (position.1 - look.last.1) as f32;
                         look.last = position;
                         self.player.look(dx, dy);
                     }
-                } else if let Some(move_touch) = &mut self.move_touch {
-                    if move_touch.id == touch.id {
-                        move_touch.current = position;
-                    }
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.ui.touch_end(touch.id, x, y, &layout) {
+                    return None;
+                }
                 if let Some(look) = &self.look_touch {
                     if look.id == touch.id {
-                        let tap = touch.phase == TouchPhase::Ended && look.is_tap(position);
-                        self.jump_requested = tap;
-                        // The same tap is the attack: Minecraft's touch controls
-                        // swing the arm on a tap and look on a drag.
-                        self.attack_requested = tap;
+                        // Minecraft's touch controls swing the arm on a tap
+                        // and look on a drag; jumping has its own button.
+                        self.attack_requested =
+                            touch.phase == TouchPhase::Ended && look.is_tap(position);
                         self.look_touch = None;
                     }
                 }
-                if self.move_touch.as_ref().is_some_and(|t| t.id == touch.id) {
-                    self.move_touch = None;
-                }
             }
         }
+        None
     }
 
-    /// Tracks the movement keys, leaving other keys to their handlers.
-    fn key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) {
-        let PhysicalKey::Code(code) = key else {
+    /// Uploads whatever of the UI changed since the last frame: the atlas
+    /// after a pack switch, the geometry after any state or size change, and
+    /// the block in the hand.
+    fn sync_ui(&mut self) {
+        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        if code == KeyCode::KeyB && pressed && !repeat && self.benchmark.result.is_none() {
-            self.start_benchmark();
-            return;
+        if self.ui_atlas_uploaded != self.ui.atlas_revision() {
+            renderer.set_ui_atlas(&self.ui.atlas().image);
+            self.ui_atlas_uploaded = self.ui.atlas_revision();
+        }
+        let size = window.inner_size();
+        let key = (self.ui.revision(), size.width, size.height);
+        if self.ui_uploaded != Some(key) {
+            renderer.set_ui(&self.ui.build(size.width, size.height));
+            self.ui_uploaded = Some(key);
+        }
+        renderer.set_held_block(self.ui.inventory.held().map(|s| s.item.block_id()));
+    }
+
+    /// Routes a key through the action layer.
+    fn key(&mut self, key: PhysicalKey, pressed: bool, repeat: bool) -> Option<Request> {
+        let PhysicalKey::Code(code) = key else {
+            return None;
+        };
+        let action = default_key(code)?;
+        if action == InputAction::Benchmark {
+            if pressed && !repeat && self.benchmark.result.is_none() {
+                self.start_benchmark();
+            }
+            return None;
         }
         if self.benchmark.active() || self.benchmark.result.is_some() {
-            return;
+            return None;
         }
-        match code {
-            KeyCode::KeyW => self.keys.forward = pressed,
-            KeyCode::KeyS => self.keys.back = pressed,
-            KeyCode::KeyA => self.keys.left = pressed,
-            KeyCode::KeyD => self.keys.right = pressed,
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.keys.sprint = pressed,
-            // Jump is edge-triggered: holding the key must not bounce the
-            // player every time it lands.
-            KeyCode::Space if pressed && !repeat => self.jump_requested = true,
-            _ => {}
-        }
+        self.ui.action(action, pressed, repeat)
     }
 }
 
@@ -1095,11 +1074,7 @@ impl ApplicationHandler for App {
         self.pending_cpu = CpuPhases::default();
         event_loop.set_control_flow(ControlFlow::Wait);
         // Held touches will never see their release event.
-        self.look_touch = None;
-        self.move_touch = None;
-        self.keys = KeyState::default();
-        self.jump_requested = false;
-        self.attack_requested = false;
+        self.clear_input();
     }
 
     fn window_event(
@@ -1112,30 +1087,66 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                if pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
-                    if self.benchmark.active() {
-                        self.abort_benchmark("cancelled_by_user");
-                    } else if self.benchmark.result.is_some() {
-                        self.benchmark = Benchmark::default();
-                        self.clear_input();
-                    } else {
-                        event_loop.exit();
+                let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
+                if pressed && escape && self.benchmark.active() {
+                    self.abort_benchmark("cancelled_by_user");
+                } else if pressed && escape && self.benchmark.result.is_some() {
+                    self.benchmark = Benchmark::default();
+                    self.clear_input();
+                } else if pressed && self.ui.wants_text() && !escape {
+                    // The creative search field has focus: keys type.
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
+                        self.ui.backspace();
+                    } else if event.physical_key == PhysicalKey::Code(KeyCode::Enter) {
+                        self.ui.finish_text();
+                    } else if let Some(text) = &event.text {
+                        self.ui.type_text(text);
                     }
+                } else if let Some(request) = self.key(event.physical_key, pressed, event.repeat) {
+                    self.request(request, event_loop);
                 }
-                self.key(event.physical_key, pressed, event.repeat);
             }
-            WindowEvent::Touch(touch) => self.touch(touch),
-            // The desktop equivalent of a tap, so the swing can be tried
-            // without a touch screen.
-            WindowEvent::CursorMoved { position, .. } => self.cursor = (position.x, position.y),
+            WindowEvent::Touch(touch) => {
+                if let Some(request) = self.touch(touch) {
+                    self.request(request, event_loop);
+                }
+            }
+            // The mouse presses the same on-screen controls a finger does; a
+            // click anywhere else is the desktop equivalent of a tap.
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                let layout = self.layout();
+                self.ui
+                    .touch_move(MOUSE_POINTER, position.x as f32, position.y as f32, &layout);
+            }
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
             } => {
-                if !self.benchmark_click(self.cursor) {
-                    self.attack_requested = true;
+                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                let layout = self.layout();
+                if state == ElementState::Released {
+                    self.ui.touch_end(MOUSE_POINTER, x, y, &layout);
+                } else if !self.benchmark_click(self.cursor)
+                    && !self.benchmark.active()
+                    && self.benchmark.result.is_none()
+                {
+                    match self.ui.touch_start(MOUSE_POINTER, x, y, &layout) {
+                        TouchOutcome::Request(request) => self.request(request, event_loop),
+                        TouchOutcome::Handled => {}
+                        TouchOutcome::Unhandled => {
+                            self.attack_requested = !self.ui.blocks_world();
+                        }
+                    }
                 }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y.signum() as i32,
+                    MouseScrollDelta::PixelDelta(p) => -(p.y.signum() as i32),
+                };
+                self.ui.scroll(steps);
             }
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
                 self.live_fps.reset();
@@ -1202,7 +1213,10 @@ impl ApplicationHandler for App {
     ) {
         // Desktop mouse-look. Android sends touches instead, and never this.
         if let DeviceEvent::MouseMotion { delta } = event {
-            if !self.benchmark.active() && self.benchmark.result.is_none() {
+            if !self.benchmark.active()
+                && self.benchmark.result.is_none()
+                && !self.ui.blocks_world()
+            {
                 self.player.look(delta.0 as f32, delta.1 as f32);
             }
         }
@@ -1217,10 +1231,14 @@ impl ApplicationHandler for App {
         let upload_ms = self.poll_columns();
         // Benchmark physics/input are frozen; timestamps remain uncapped.
         // A result panel also stays still until it is closed.
-        if !self.benchmark.active() && self.benchmark.result.is_none() {
+        // The pause menu pauses the game, as Bedrock's does in single player.
+        if !self.benchmark.active() && self.benchmark.result.is_none() && !self.ui.paused() {
             self.advance(dt.min(MAX_FRAME_SECONDS));
+        } else if self.ui.paused() {
+            self.accumulator = 0.0;
         }
         self.update_benchmark(now);
+        self.sync_ui();
 
         if let Some(renderer) = &mut self.renderer {
             renderer.set_fps(self.live_fps.fps());

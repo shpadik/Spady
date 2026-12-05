@@ -91,6 +91,15 @@ pub const PLAYER_WIDTH: f32 = 0.6;
 /// Player hitbox height, in blocks.
 pub const PLAYER_HEIGHT: f32 = 1.8;
 
+/// Ground speed while sneaking, as a fraction of walking (Bedrock: 0.3).
+pub const SNEAK_MULTIPLIER: f32 = 0.3;
+
+/// How far a sneaking player probes below the feet for an edge, in blocks.
+const EDGE_PROBE: f32 = 0.6;
+
+/// Step by which a sneaking move is shortened until it keeps ground below.
+const EDGE_STEP: f32 = 0.05;
+
 /// Hitbox height while sneaking.
 pub const SNEAKING_HEIGHT: f32 = 1.65;
 
@@ -438,8 +447,14 @@ impl Body {
         if self.on_ground {
             self.velocity.x *= GROUND_FRICTION;
             self.velocity.z *= GROUND_FRICTION;
-            let acceleration =
-                GROUND_ACCELERATION * if sprinting { SPRINT_MULTIPLIER } else { 1.0 };
+            let acceleration = GROUND_ACCELERATION
+                * if self.sneaking {
+                    SNEAK_MULTIPLIER
+                } else if sprinting {
+                    SPRINT_MULTIPLIER
+                } else {
+                    1.0
+                };
             self.velocity.x += direction.x * acceleration;
             self.velocity.z += direction.z * acceleration;
         } else {
@@ -490,6 +505,9 @@ impl Body {
 
     /// Moves along X and then Z, with a step-up attempt when either is blocked.
     fn move_horizontal(&mut self, collision: &Collision) {
+        if self.sneaking && self.on_ground {
+            self.hold_edges(collision);
+        }
         let delta = Vec3::new(self.velocity.x, 0.0, self.velocity.z);
         if delta == Vec3::ZERO {
             return;
@@ -502,6 +520,37 @@ impl Body {
         if blocked_x || blocked_z {
             self.try_step(delta, collision);
         }
+    }
+
+    /// Sneaking never walks off a ledge: shorten each axis of the move until
+    /// the box, dropped [`EDGE_PROBE`], would still stand on something.
+    fn hold_edges(&mut self, collision: &Collision) {
+        let supported = |body: &Self, x: f32, z: f32| {
+            body.collides_at(body.feet + Vec3::new(x, -EDGE_PROBE, z), collision)
+        };
+        if !supported(self, 0.0, 0.0) {
+            return;
+        }
+        let shorten = |v: f32| {
+            if v.abs() <= EDGE_STEP {
+                0.0
+            } else {
+                v - EDGE_STEP * v.signum()
+            }
+        };
+        let (mut x, mut z) = (self.velocity.x, self.velocity.z);
+        while x != 0.0 && !supported(self, x, 0.0) {
+            x = shorten(x);
+        }
+        while z != 0.0 && !supported(self, 0.0, z) {
+            z = shorten(z);
+        }
+        while x != 0.0 && z != 0.0 && !supported(self, x, z) {
+            x = shorten(x);
+            z = shorten(z);
+        }
+        self.velocity.x = x;
+        self.velocity.z = z;
     }
 
     /// Moves along one horizontal axis, returning whether it was blocked.
@@ -606,6 +655,45 @@ mod tests {
         for _ in 0..count {
             body.tick(camera, input, false, false, collision);
         }
+    }
+
+    #[test]
+    fn sneaking_walks_at_three_tenths_of_walking_speed() {
+        let collision = floor();
+        let camera = Player::new(Vec3::ZERO);
+        let mut walker = standing();
+        let mut sneaker = standing();
+        sneaker.sneaking = true;
+        ticks(&mut walker, &camera, Vec2::Y, 60, &collision);
+        ticks(&mut sneaker, &camera, Vec2::Y, 60, &collision);
+        let ratio = sneaker.speed() / walker.speed();
+        assert!((ratio - SNEAK_MULTIPLIER).abs() < 0.01, "{ratio}");
+    }
+
+    #[test]
+    fn sneaking_stops_at_a_ledge_and_walking_falls_off() {
+        // A 4x4 platform at y = 63, with the void beyond x = 4.
+        let mut collision = Collision::default();
+        for x in 0..4 {
+            for z in 0..4 {
+                collision.insert_solid(x, 63, z);
+            }
+        }
+        let east = Player {
+            position: Vec3::ZERO,
+            yaw: std::f32::consts::FRAC_PI_2,
+            pitch: 0.0,
+        };
+        let mut sneaker = Body::new(Vec3::new(2.0, 64.0, 2.0));
+        sneaker.sneaking = true;
+        ticks(&mut sneaker, &east, Vec2::Y, 200, &collision);
+        assert!(sneaker.on_ground, "{sneaker:?}");
+        assert_eq!(sneaker.feet.y, 64.0);
+        // The box may hang over the edge, but its footprint keeps ground.
+        assert!(sneaker.feet.x > 3.9 && sneaker.feet.x < 4.0 + PLAYER_WIDTH * 0.5);
+        let mut walker = Body::new(Vec3::new(2.0, 64.0, 2.0));
+        ticks(&mut walker, &east, Vec2::Y, 200, &collision);
+        assert!(walker.feet.y < 64.0, "walking off the edge falls");
     }
 
     #[test]

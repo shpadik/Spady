@@ -1,5 +1,5 @@
 //! Deterministic generated terrain benchmark; no world file or display needed.
-//! `cargo run --release -p spady --example fpsbench -- [--gpu OUTPUT.rgba]`
+//! `cargo run --release -p spady --example fpsbench -- [--gpu OUTPUT.rgba] [--cpu [--ui]]`
 //! Counts are submitted geometry after column frustum culling, not fragments
 //! surviving GPU back-face/depth tests. CPU mesh timing excludes disk I/O.
 use glam::{Mat4, Vec3};
@@ -147,6 +147,14 @@ fn main() {
             let mut settings = renderer.sweep_settings();
             settings.terrain_batches = true;
             renderer.apply_sweep_settings(settings).unwrap();
+        }
+        // `--ui`: draw the game UI exactly as the app does (Bedrock HUD and a
+        // block in the hand), so its frame cost is measured too.
+        if args.iter().any(|s| s == "--ui") {
+            let ui = spady::ui::GameUi::default();
+            renderer.set_ui_atlas(&ui.atlas().image);
+            renderer.set_ui(&ui.build(640, 360));
+            renderer.set_held_block(ui.inventory.held().map(|s| s.item.block_id()));
         }
         println!("{}", renderer.benchmark_metadata());
         let upload = Instant::now();

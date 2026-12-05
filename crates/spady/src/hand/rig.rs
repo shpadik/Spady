@@ -423,6 +423,53 @@ pub fn rotation(radians: Vec3) -> Mat4 {
 }
 
 /// Emits one box: six quads, UV-unfolded from its own `uv` origin.
+/// A block held in the hand: a cube of `size` model units centred at `centre`
+/// in `bone`'s space, so it rides the arm through the swing and the bob.
+///
+/// Every corner of the top face samples `top` and every other face samples
+/// `side`; both are texture coordinates of one flat colour, which is how a
+/// block in the hand gets the same colours as the world's flat-shaded blocks.
+#[must_use]
+pub fn held_block_mesh(
+    bone: usize,
+    centre: Vec3,
+    size: f32,
+    top: [f32; 2],
+    side: [f32; 2],
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    let half = Vec3::splat(size * 0.5);
+    for face in Face::ALL {
+        let normal = face.normal();
+        let right = face.right();
+        let down = face.down();
+        let face_centre = centre + normal * half.dot(normal.abs());
+        let (r, d) = (right * half.dot(right.abs()), down * half.dot(down.abs()));
+        let uv = if face == Face::Up { top } else { side };
+        let base = mesh.vertices.len() as u32;
+        for corner in [
+            face_centre - r - d,
+            face_centre + r - d,
+            face_centre + r + d,
+            face_centre - r + d,
+        ] {
+            mesh.vertices.push(HandVertex {
+                position: corner.to_array(),
+                normal: normal.to_array(),
+                uv,
+            });
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mesh.parts.push(MeshPart {
+        bone,
+        first_vertex: 0,
+        vertex_count: mesh.vertices.len(),
+    });
+    mesh
+}
+
 fn push_cube(cube: &Cube, mesh: &mut Mesh) {
     // `inflate` grows the box on both sides of every axis, but the texture
     // layout is the one the uninflated size describes: that is how the jacket
