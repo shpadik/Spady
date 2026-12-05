@@ -13,6 +13,49 @@ pub const TEST_SECONDS: f64 = 30.0;
 const MAX_WAIT_SECONDS: f64 = 180.0;
 const MAX_SAMPLES: usize = 1_000_000;
 
+/// CPU wall-clock work inside a successful present interval, in milliseconds.
+/// These are not GPU timestamps: submit/present may include driver blocking.
+/// Event-loop/OS time is deliberately left unattributed, not called GPU time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuPhases {
+    pub update_streaming: f64,
+    pub mesh_upload: f64,
+    pub encode: f64,
+    pub surface_acquire: f64,
+    pub submit_present: f64,
+}
+
+impl CpuPhases {
+    pub fn values(self) -> [f64; 5] {
+        [
+            self.update_streaming,
+            self.mesh_upload,
+            self.encode,
+            self.surface_acquire,
+            self.submit_present,
+        ]
+    }
+}
+
+pub const CPU_PHASE_NAMES: [&str; 5] = [
+    "update_streaming",
+    "mesh_upload",
+    "encode",
+    "surface_acquire",
+    "submit_present",
+];
+
+/// Phase statistics allow true zero work (unlike present intervals).
+pub fn phase_mean_p99(samples: &[f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    (mean, sorted[(sorted.len() * 99).div_ceil(100) - 1])
+}
+
 /// Terrain submitted to the world pass, before GPU back-face/depth rejection.
 /// The arm and HUD are rendered but deliberately excluded from these counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +86,7 @@ pub struct Benchmark {
     quiet_since: Option<Instant>,
     last_present: Option<Instant>,
     samples: Vec<f64>,
+    cpu_samples: Vec<[f64; 5]>,
     totals: [u128; 4],
     minimum: [u64; 4],
     maximum: [u64; 4],
@@ -59,6 +103,7 @@ impl Default for Benchmark {
             quiet_since: None,
             last_present: None,
             samples: Vec::new(),
+            cpu_samples: Vec::new(),
             totals: [0; 4],
             minimum: [u64::MAX; 4],
             maximum: [0; 4],
@@ -82,6 +127,7 @@ impl Benchmark {
             started: now,
             // Reserve outside the timed run; grow only if genuinely needed.
             samples: Vec::with_capacity(60_000),
+            cpu_samples: Vec::with_capacity(60_000),
             ..Self::default()
         };
     }
@@ -161,11 +207,31 @@ impl Benchmark {
         }
     }
 
+    /// Cache the running overlay until its visible countdown actually changes.
+    /// Formatting strings every present is avoidable benchmark overhead.
+    pub fn status_key(&self, now: Instant) -> (Phase, u32) {
+        let seconds = match self.phase {
+            Phase::Warmup => WARMUP_SECONDS,
+            Phase::Measuring => TEST_SECONDS,
+            _ => 0.0,
+        };
+        (
+            self.phase,
+            (seconds - now.duration_since(self.started).as_secs_f64())
+                .max(0.0)
+                .ceil() as u32,
+        )
+    }
+
     /// Timestamp immediately after a successful queue present. The first
     /// present is only a boundary: every following interval contributes once.
     /// The final complete interval may cross thirty seconds; actual duration
     /// is reported. No single-frame FPS averaging or tail-frame exclusion.
     pub fn presented(&mut self, now: Instant, drawn: DrawStats) {
+        self.presented_with_cpu(now, drawn, CpuPhases::default());
+    }
+
+    pub fn presented_with_cpu(&mut self, now: Instant, drawn: DrawStats, cpu: CpuPhases) {
         if self.phase != Phase::Measuring {
             return;
         }
@@ -183,6 +249,7 @@ impl Benchmark {
             return;
         }
         self.samples.push(ms);
+        self.cpu_samples.push(cpu.values());
         let counts = [
             drawn.columns,
             drawn.triangles,
@@ -240,6 +307,21 @@ impl Benchmark {
                 self.maximum[i],
             ));
         }
+        text.push_str("cpu_phase_schema=1\ncpu_phase_unit=ms\n");
+        for (index, name) in CPU_PHASE_NAMES.iter().enumerate() {
+            let samples: Vec<_> = self.cpu_samples.iter().map(|p| p[index]).collect();
+            let (mean, p99) = phase_mean_p99(&samples);
+            text.push_str(&format!(
+                "cpu_{name}_ms_mean={mean:.6}\ncpu_{name}_ms_p99={p99:.6}\n"
+            ));
+        }
+        text.push_str(
+            "cpu_phase_scope=successful present intervals; zero-work frames included\n\
+             cpu_update_scope=app update/streaming/camera/UI; excludes mesh upload\n\
+             cpu_encode_scope=encoder creation + visibility + world/arm/HUD + finish\n\
+             cpu_submit_scope=queue submit + present; may block in driver\n\
+             cpu_unattributed=event-loop/OS scheduling and bookkeeping; not GPU time\n",
+        );
         text.push_str(
             "path=anchor fixed; yaw 0..360deg; pitch -10deg\n\
              settle_quiet_s=2\nwarmup_s=5\ntarget_measure_s=30\n\
@@ -319,6 +401,60 @@ mod tests {
     use std::time::Duration;
     fn at(start: Instant, seconds: f64) -> Instant {
         start + Duration::from_secs_f64(seconds)
+    }
+    #[test]
+    fn running_overlay_cache_changes_only_at_phase_or_countdown_boundaries() {
+        let t = Instant::now();
+        let mut b = Benchmark::default();
+        b.start(t, Vec3::ZERO);
+        b.tick(t, true, false);
+        b.tick(at(t, 2.0), true, false);
+        assert_eq!(b.status_key(at(t, 2.1)), (Phase::Warmup, 5));
+        assert_eq!(b.status_key(at(t, 2.9)), (Phase::Warmup, 5));
+        assert_eq!(b.status_key(at(t, 3.0)), (Phase::Warmup, 4));
+        b.tick(at(t, 7.0), true, false);
+        assert_eq!(b.status_key(at(t, 7.1)), (Phase::Measuring, 30));
+        assert_eq!(b.status_key(at(t, 8.1)), (Phase::Measuring, 29));
+    }
+
+    #[test]
+    fn phase_statistics_include_zero_work_and_full_stalls() {
+        let mut samples = vec![0.0; 100];
+        samples[98] = 10.0;
+        samples[99] = 100.0;
+        assert_eq!(phase_mean_p99(&samples), (1.1, 10.0));
+        assert_eq!(phase_mean_p99(&[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn cpu_phases_align_with_intervals_and_do_not_change_v1_scores() {
+        let t = Instant::now();
+        let mut b = Benchmark::default();
+        b.start(t, Vec3::ZERO);
+        b.tick(t, true, false);
+        b.tick(at(t, 2.0), true, false);
+        b.tick(at(t, 7.0), true, false);
+        let cpu = CpuPhases {
+            encode: 2.5,
+            ..CpuPhases::default()
+        };
+        b.presented_with_cpu(
+            at(t, 7.0),
+            DrawStats::default(),
+            CpuPhases {
+                encode: 999.0,
+                ..cpu
+            },
+        );
+        for i in 1..=3000 {
+            b.presented_with_cpu(at(t, 7.0 + i as f64 / 100.0), DrawStats::default(), cpu);
+        }
+        let text = b.result.unwrap();
+        assert!(text.contains("fps_average=100.000\n"));
+        assert!(text.contains("cpu_encode_ms_mean=2.500000\n"));
+        assert!(text.contains("cpu_encode_ms_p99=2.500000\n"));
+        assert!(text.contains("cpu_mesh_upload_ms_mean=0.000000\n"));
+        assert_eq!(b.samples.len(), b.cpu_samples.len());
     }
     #[test]
     fn stats_use_total_time_not_mean_instantaneous_fps() {

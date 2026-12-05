@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use self::hand::HandPass;
-use crate::benchmark::{single_line, DrawStats};
+use crate::benchmark::{single_line, CpuPhases, DrawStats};
 use crate::hand::{HandAssets, HandPose};
 use hud::Hud;
 
@@ -166,7 +166,8 @@ struct SurfaceState {
 struct Geometry {
     bounds: WorldBounds,
     vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
+    /// None uses the renderer's shared canonical quad indices.
+    index_buffer: Option<wgpu::Buffer>,
     index_count: u32,
     origin_buffer: Option<wgpu::Buffer>,
 }
@@ -221,6 +222,8 @@ pub struct Renderer {
     geometry: Option<Geometry>,
     columns: HashMap<(i32, i32), Geometry>,
     visible_columns: Vec<((i32, i32), f32)>,
+    quad_indices: Option<wgpu::Buffer>,
+    quad_index_capacity: usize,
     view_projection: Mat4,
     stream_start: Option<Instant>,
     drew_column: bool,
@@ -236,6 +239,7 @@ pub struct Renderer {
     fps: f32,
     last_draw: DrawStats,
     presented: u64,
+    last_cpu: CpuPhases,
 }
 
 impl Renderer {
@@ -309,6 +313,8 @@ impl Renderer {
             geometry: None,
             columns: HashMap::new(),
             visible_columns: Vec::new(),
+            quad_indices: None,
+            quad_index_capacity: 0,
             view_projection: Mat4::IDENTITY,
             stream_start: None,
             drew_column: false,
@@ -321,6 +327,7 @@ impl Renderer {
             fps: 0.0,
             last_draw: DrawStats::default(),
             presented: 0,
+            last_cpu: CpuPhases::default(),
         };
         renderer.resume(&window)?;
         Ok(renderer)
@@ -415,6 +422,8 @@ impl Renderer {
             geometry: None,
             columns: HashMap::new(),
             visible_columns: Vec::new(),
+            quad_indices: None,
+            quad_index_capacity: 0,
             view_projection: Mat4::IDENTITY,
             stream_start: None,
             drew_column: false,
@@ -432,6 +441,7 @@ impl Renderer {
             fps: 0.0,
             last_draw: DrawStats::default(),
             presented: 0,
+            last_cpu: CpuPhases::default(),
         })
     }
 
@@ -544,7 +554,7 @@ impl Renderer {
         self.geometry = Some(Geometry {
             bounds: WorldBounds::of(vertices),
             vertex_buffer,
-            index_buffer,
+            index_buffer: Some(index_buffer),
             index_count: indices.len() as u32,
             origin_buffer: None,
         });
@@ -561,7 +571,7 @@ impl Renderer {
             .iter()
             .map(|&v| PackedMeshVertex::pack(v, column))
             .collect();
-        let Some(packed) = packed else {
+        let Some(mut packed) = packed else {
             // Public tool callers may supply non-integer or non-column geometry.
             // Keep that supported, never silently truncate a coordinate.
             let static_geometry = self.geometry.take();
@@ -571,6 +581,23 @@ impl Renderer {
             self.columns.insert(column, geometry);
             return;
         };
+        // Both face windings become the same index sequence by swapping two
+        // uploaded vertices, not by changing triangles or the mesh's public API.
+        // A tool's arbitrary triangle mesh retains its private index buffer.
+        let shared = canonical_quad_vertices(&mut packed, indices);
+        if shared && indices.len() > self.quad_index_capacity {
+            let quads = (indices.len() / 6).next_power_of_two();
+            let data = quad_indices(quads);
+            self.quad_indices = Some(wgpu::util::DeviceExt::create_buffer_init(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("shared quad indices"),
+                    contents: bytemuck::cast_slice(&data),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ));
+            self.quad_index_capacity = data.len();
+        }
         let buffer = |label, bytes: &[u8]| {
             wgpu::util::DeviceExt::create_buffer_init(
                 &self.device,
@@ -586,14 +613,16 @@ impl Renderer {
             bounds: WorldBounds::of(vertices),
             vertex_buffer: buffer("packed column vertices", bytemuck::cast_slice(&packed)),
             origin_buffer: Some(buffer("column origin", bytemuck::cast_slice(&origin))),
-            index_buffer: wgpu::util::DeviceExt::create_buffer_init(
-                &self.device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("column indices"),
-                    contents: bytemuck::cast_slice(indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ),
+            index_buffer: (!shared).then(|| {
+                wgpu::util::DeviceExt::create_buffer_init(
+                    &self.device,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("column indices"),
+                        contents: bytemuck::cast_slice(indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    },
+                )
+            }),
             index_count: indices.len() as u32,
         };
         self.columns.insert(column, geometry);
@@ -724,6 +753,8 @@ impl Renderer {
     /// occluded window) reconfigure as needed and report success so the loop can
     /// simply try the next frame.
     pub fn render(&mut self) -> Result<(), String> {
+        self.last_cpu = CpuPhases::default();
+        let acquire_start = Instant::now();
         let Some(state) = self.surface.as_mut() else {
             return Ok(());
         };
@@ -748,16 +779,22 @@ impl Renderer {
         // Cloned so the surface borrow ends before `draw`, which needs all of
         // `self`; views are refcounted handles.
         let depth = state.depth_view.clone();
+        self.last_cpu.surface_acquire = acquire_start.elapsed().as_secs_f64() * 1000.0;
 
+        let encode_start = Instant::now();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
         self.draw(&mut encoder, &colour, &depth);
-        self.queue.submit(Some(encoder.finish()));
+        let commands = encoder.finish();
+        self.last_cpu.encode = encode_start.elapsed().as_secs_f64() * 1000.0;
+        let submit_start = Instant::now();
+        self.queue.submit(Some(commands));
         // wgpu 30 presents through the queue rather than `SurfaceTexture`.
         self.queue.present(frame);
+        self.last_cpu.submit_present = submit_start.elapsed().as_secs_f64() * 1000.0;
         self.presented = self.presented.wrapping_add(1);
         if self.drew_column {
             if let Some(started) = self.stream_start.take() {
@@ -765,6 +802,43 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    pub fn last_cpu_phases(&self) -> CpuPhases {
+        self.last_cpu
+    }
+
+    /// CPU-only encode/submit timing using the shipping draw path, without
+    /// readback. GPU completion is waited for AFTER the measured phases, so
+    /// successive samples cannot build up an unbounded software-driver queue.
+    /// No surface/present exists here; those fields stay zero, not estimates.
+    pub fn measure_headless_frame(&mut self) -> Result<CpuPhases, String> {
+        let offscreen = self
+            .offscreen
+            .as_ref()
+            .ok_or("headless renderer required")?;
+        let colour = offscreen.colour_view.clone();
+        let depth = offscreen.depth_view.clone();
+        let start = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("CPU benchmark encoder"),
+            });
+        self.draw(&mut encoder, &colour, &depth);
+        let commands = encoder.finish();
+        let encode = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        self.queue.submit(Some(commands));
+        let submit_present = start.elapsed().as_secs_f64() * 1000.0;
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        Ok(CpuPhases {
+            encode,
+            submit_present,
+            ..CpuPhases::default()
+        })
     }
 
     /// Draws one frame into an offscreen target and returns its pixels.
@@ -911,27 +985,48 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             // Before the world arrives there is nothing to bind; the pass still
             // clears the colour and depth targets, which is the sky.
             self.drew_column = false;
-            for geometry in self.geometry.iter().chain(
-                self.visible_columns
-                    .iter()
-                    .map(|(key, _)| &self.columns[key]),
-            ) {
-                if !geometry.bounds.in_frustum(self.view_projection) {
-                    continue;
+            let mut pipeline_packed = None;
+            let mut shared_indices_bound = false;
+            for geometry in self
+                .geometry
+                .iter()
+                .filter(|g| g.bounds.in_frustum(self.view_projection))
+                .chain(
+                    self.visible_columns
+                        .iter()
+                        .map(|(key, _)| &self.columns[key]),
+                )
+            {
+                let packed = geometry.origin_buffer.is_some();
+                if pipeline_packed != Some(packed) {
+                    pass.set_pipeline(if packed {
+                        &self.packed_pipeline
+                    } else {
+                        &self.pipeline
+                    });
+                    pipeline_packed = Some(packed);
                 }
                 if let Some(origin) = &geometry.origin_buffer {
-                    pass.set_pipeline(&self.packed_pipeline);
                     pass.set_vertex_buffer(1, origin.slice(..));
-                } else {
-                    pass.set_pipeline(&self.pipeline);
                 }
                 pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
-                pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                if let Some(indices) = &geometry.index_buffer {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    shared_indices_bound = false;
+                } else if !shared_indices_bound {
+                    pass.set_index_buffer(
+                        self.quad_indices
+                            .as_ref()
+                            .expect("quad buffer uploaded")
+                            .slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    shared_indices_bound = true;
+                }
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
                 self.last_draw.columns += 1;
                 self.last_draw.triangles += u64::from(geometry.index_count) / 3;
@@ -1016,6 +1111,39 @@ impl Renderer {
             self.hud.draw(&mut pass);
         }
     }
+}
+
+/// Recognize block-mesh's two windings before mutating anything. Negative
+/// winding becomes positive by swapping vertices 1/2; the second triangle is
+/// cyclically rotated, preserving its winding and exact interpolation.
+fn canonical_quad_vertices(vertices: &mut [PackedMeshVertex], indices: &[u32]) -> bool {
+    if !vertices.len().is_multiple_of(4) || vertices.len() / 4 * 6 != indices.len() {
+        return false;
+    }
+    let positive = |b| [b, b + 1, b + 2, b + 1, b + 3, b + 2];
+    let negative = |b| [b, b + 2, b + 1, b + 1, b + 2, b + 3];
+    let (quads, _) = indices.as_chunks::<6>();
+    if !quads.iter().enumerate().all(|(q, i)| {
+        let b = (q * 4) as u32;
+        *i == positive(b) || *i == negative(b)
+    }) {
+        return false;
+    }
+    for (q, i) in quads.iter().enumerate() {
+        if i[1] == (q * 4 + 2) as u32 {
+            vertices.swap(q * 4 + 1, q * 4 + 2);
+        }
+    }
+    true
+}
+
+fn quad_indices(quads: usize) -> Vec<u32> {
+    (0..quads)
+        .flat_map(|q| {
+            let b = (q * 4) as u32;
+            [b, b + 1, b + 2, b + 1, b + 3, b + 2]
+        })
+        .collect()
 }
 
 /// wgpu's documented Auto fallback, not an estimate of display refresh rate.
@@ -1280,6 +1408,72 @@ mod tests {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn shared_quad_indices_preserve_both_windings_on_all_six_faces() {
+        let mut layer = vec![0; 4096];
+        layer[0] = 1;
+        let chunks = [spady_world::ChunkData {
+            x: 0,
+            z: 0,
+            index: 0,
+            layers: vec![spady_world::SubchunkLayer {
+                bits_per_index: 1,
+                palette_type: 0,
+                palette: Vec::new(),
+                block_grid: layer,
+            }],
+        }];
+        let mesh = spady_world::mesh::ColumnMesher::default().mesh_with_neighbors(&chunks, &[]);
+        let mut packed: Vec<_> = mesh
+            .vertices
+            .iter()
+            .map(|v| PackedMeshVertex::pack(*v, (0, 0)).unwrap())
+            .collect();
+        let original = packed.clone();
+        assert_eq!(mesh.indices.len(), 36);
+        assert!(canonical_quad_vertices(&mut packed, &mesh.indices));
+        let shared = quad_indices(packed.len() / 4);
+        assert_eq!(mesh.indices.len(), shared.len());
+        for (before, after) in mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(shared.as_chunks::<3>().0)
+        {
+            let a = before.map(|i| original[i as usize]);
+            let b = after.map(|i| packed[i as usize]);
+            assert!((0..3).any(|r| (0..3)
+                .all(|j| bytemuck::bytes_of(&a[j]) == bytemuck::bytes_of(&b[(j + r) % 3]))));
+        }
+    }
+
+    #[test]
+    fn arbitrary_tool_indices_do_not_partially_reorder_the_mesh() {
+        let v = PackedMeshVertex::pack(vertex_for_quad_test(), (0, 0)).unwrap();
+        let mut vertices = vec![v; 8];
+        let before = vertices.clone();
+        let mut indices = quad_indices(2);
+        indices[1] = 2;
+        indices[2] = 1;
+        indices[3..6].copy_from_slice(&[1, 2, 3]);
+        indices[11] = 100;
+        assert!(!canonical_quad_vertices(&mut vertices, &indices));
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&vertices),
+            bytemuck::cast_slice::<_, u8>(&before)
+        );
+        assert!(!canonical_quad_vertices(&mut vertices, &[0, 1, 2]));
+    }
+
+    fn vertex_for_quad_test() -> MeshVertex {
+        MeshVertex {
+            position: Vec3::ZERO,
+            normal: Vec3::Y,
+            block_id: 1,
+        }
+    }
 
     #[test]
     fn reported_present_mode_follows_wgpu_auto_fallbacks() {

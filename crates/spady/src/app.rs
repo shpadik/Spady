@@ -53,7 +53,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::benchmark::{single_line, Benchmark, Phase};
+use crate::benchmark::{single_line, Benchmark, CpuPhases, Phase};
 use crate::hand::{hand_projection, HandAssets, HandPose, Swing, Walk};
 use crate::physics::{Body, Collision, TICK_SECONDS};
 use crate::player::Player;
@@ -181,6 +181,9 @@ pub(crate) struct App {
     move_touch: Option<MoveTouch>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    /// Work since the previous successful present; event-loop time is excluded.
+    pending_cpu: CpuPhases,
+    benchmark_overlay_key: Option<(Phase, u32)>,
     /// The arm's rig and skin.
     hand: HandAssets,
     /// How far through an attack swing the arm is.
@@ -225,6 +228,8 @@ impl App {
             move_touch: None,
             window: None,
             renderer: None,
+            pending_cpu: CpuPhases::default(),
+            benchmark_overlay_key: None,
             // Compiled into the binary and decoded before the window exists, so
             // the first frame already has the hand.
             hand: HandAssets::embedded(),
@@ -298,9 +303,9 @@ impl App {
     /// Uploads at most sixteen columns and spends at most two milliseconds starting
     /// uploads per frame. One unusually complex column can exceed this soft
     /// budget; columns are the indivisible residency/collision unit.
-    fn poll_columns(&mut self) {
+    fn poll_columns(&mut self) -> f64 {
         let Some(streamer) = &mut self.streamer else {
-            return;
+            return 0.0;
         };
         let center = (
             (self.body.feet.x.floor() as i32).div_euclid(16),
@@ -322,12 +327,13 @@ impl App {
         }
         // Keep results bounded on workers until a window/device exists.
         let Some(renderer) = &mut self.renderer else {
-            return;
+            return 0.0;
         };
         if !renderer.is_ready() {
-            return;
+            return 0.0;
         }
         let start = Instant::now();
+        let mut upload_ms = 0.0;
         for _ in 0..16 {
             if start.elapsed().as_micros() >= 2000 {
                 break;
@@ -354,11 +360,14 @@ impl App {
                     log::info!("Snapped streaming spawn to {:?}", feet);
                 }
             }
+            let upload = Instant::now();
             renderer.set_column(column.column, &column.mesh.vertices, &column.mesh.indices);
+            upload_ms += upload.elapsed().as_secs_f64() * 1000.0;
             self.collision
                 .insert_column(column.column, column.collision);
             streamer.adopted(column.column, column.micros);
         }
+        upload_ms
     }
 
     /// Movement input for this tick as `(forward, strafe)`, each -1..=1.
@@ -588,6 +597,15 @@ impl App {
         }
         if !self.benchmark.active() {
             self.finish_benchmark();
+        }
+        if self.benchmark.active() {
+            let key = self.benchmark.status_key(now);
+            if self.benchmark_overlay_key == Some(key) {
+                return;
+            }
+            self.benchmark_overlay_key = Some(key);
+        } else {
+            self.benchmark_overlay_key = None;
         }
         let overlay = self.benchmark_overlay();
         if let Some(renderer) = &mut self.renderer {
@@ -922,11 +940,17 @@ impl ApplicationHandler for App {
                     presentation = Some((
                         renderer.presented_frames() != before,
                         renderer.last_draw_stats(),
+                        renderer.last_cpu_phases(),
                     ));
                 }
-                if let Some((presented, stats)) = presentation {
+                if let Some((presented, stats, render_cpu)) = presentation {
+                    self.pending_cpu.encode += render_cpu.encode;
+                    self.pending_cpu.surface_acquire += render_cpu.surface_acquire;
+                    self.pending_cpu.submit_present += render_cpu.submit_present;
                     if presented {
-                        self.benchmark.presented(Instant::now(), stats);
+                        self.benchmark
+                            .presented_with_cpu(Instant::now(), stats, self.pending_cpu);
+                        self.pending_cpu = CpuPhases::default();
                     } else if matches!(self.benchmark.phase, Phase::Warmup | Phase::Measuring) {
                         self.benchmark.abort("surface_present_skipped");
                     }
@@ -956,7 +980,7 @@ impl ApplicationHandler for App {
         self.last_frame = now;
 
         self.poll_world();
-        self.poll_columns();
+        let upload_ms = self.poll_columns();
         // Benchmark physics/input are frozen; timestamps remain uncapped.
         // A result panel also stays still until it is closed.
         if !self.benchmark.active() && self.benchmark.result.is_none() {
@@ -974,6 +998,9 @@ impl ApplicationHandler for App {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_fps(self.fps);
         }
+        self.pending_cpu.mesh_upload += upload_ms;
+        self.pending_cpu.update_streaming +=
+            (now.elapsed().as_secs_f64() * 1000.0 - upload_ms).max(0.0);
 
         // Redraw continuously: physics ran above, and an uncapped present mode
         // turns this into as many frames as the display will take. While

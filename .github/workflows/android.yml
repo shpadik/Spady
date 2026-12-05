@@ -78,21 +78,29 @@ jobs:
           # 16 KB pages refuse to dlopen such a library, so align to the larger
           # size; 16 KB alignment loads fine on 4 KB devices too.
           RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
-          # A dev-profile build carries full debug info, which made the APK
-          # 132 MB. The device never reads that, and a smaller file is far
-          # easier to download and install, so drop it. This changes only the
-          # CI build; local dev builds keep their debug info.
-          CARGO_PROFILE_DEV_DEBUG: "false"
-        # No `--release`: a release build needs a release keystore, and this one
-        # is signed with the debug key above. The dev profile still emits a
-        # runnable APK, and because that key never changes, installing a new
-        # build over an old one is an update rather than a signature clash.
+        # Optimization profile and signing certificate are independent.
+        # signing.release in Cargo.toml deliberately uses the SAME committed
+        # key as existing APKs, so --release still installs as an update.
+        # The benchmark must report build_profile=release, build_opt_level=3.
         #
         # `--lib` is required: cargo-apk 0.10 builds every target it finds, and
         # this package also has a desktop `[[bin]]`. It looks for a cdylib for
         # each target, so the bin makes it panic with "Bin is not compatible
         # with Cdylib". The Android app is the cdylib, so build only that.
-        run: cargo apk build --lib --target aarch64-linux-android
+        run: cargo apk build --release --lib --target aarch64-linux-android
+
+      - name: Verify the APK keeps the existing signing certificate
+        run: |
+          APK="target/release/apk/spady.apk"
+          test -f "$APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/33.0.2/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          EXPECTED="$(keytool -exportcert -keystore crates/spady/android-keystore/debug.keystore -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)"
+          ACTUAL="$("$APKSIGNER" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')"
+          test -n "$EXPECTED" && test "$EXPECTED" = "$ACTUAL" || {
+            echo "::error::APK certificate differs from existing installs"
+            exit 1
+          }
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -102,7 +110,7 @@ jobs:
           # `spady-unaligned.apk` in that directory, but that is the unsigned
           # intermediate from before zipalign/signing and can never install;
           # uploading it only doubled the download.
-          path: target/**/apk/spady.apk
+          path: target/release/apk/spady.apk
           if-no-files-found: error
 
       - name: Publish the APK as a direct download
@@ -113,7 +121,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          APK="$(find target -path '*/apk/spady.apk' -type f | head -n 1)"
+          APK="target/release/apk/spady.apk"
           if [ -z "$APK" ]; then
             echo "::error::spady.apk was not produced"
             exit 1
@@ -123,4 +131,4 @@ jobs:
           gh release create apk-latest "$APK#spady.apk" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Spady Android APK (latest)" \
-            --notes "Signed arm64-v8a debug build of $GITHUB_SHA (run [$GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). Downloads as a plain .apk."
+            --notes "Optimized arm64-v8a release build of $GITHUB_SHA, signed with the existing compatibility key (run [$GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). Downloads as a plain .apk."
