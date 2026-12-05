@@ -40,7 +40,7 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Vec2, Vec3};
 use spady_world::{MeshVertex, WorldMesh};
@@ -49,7 +49,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent,
 };
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
@@ -60,6 +60,14 @@ use crate::player::Player;
 use crate::render::benchmark_ui::{self, Action, Overlay};
 use crate::render::{Renderer, WorldBounds};
 use crate::streaming::Streamer;
+use crate::sweep::{self, SweepReport, SweepSettings};
+
+struct SweepState {
+    report: SweepReport,
+    saved: SweepSettings,
+    pause_until: Option<Instant>,
+    stopping: bool,
+}
 use crate::StreamingWorld;
 
 /// Longest frame the tick accumulator will honour, in seconds.
@@ -184,6 +192,13 @@ pub(crate) struct App {
     /// Work since the previous successful present; event-loop time is excluded.
     pending_cpu: CpuPhases,
     benchmark_overlay_key: Option<(Phase, u32)>,
+    app_started: Instant,
+    benchmark_run_index: u64,
+    benchmark_started_uptime: f64,
+    gpu_drain_started: Option<Instant>,
+    gpu_report_appended: bool,
+    sweep: Option<SweepState>,
+    next_capped_frame: Instant,
     /// The arm's rig and skin.
     hand: HandAssets,
     /// How far through an attack swing the arm is.
@@ -230,6 +245,13 @@ impl App {
             renderer: None,
             pending_cpu: CpuPhases::default(),
             benchmark_overlay_key: None,
+            app_started: Instant::now(),
+            benchmark_run_index: 0,
+            benchmark_started_uptime: 0.0,
+            gpu_drain_started: None,
+            gpu_report_appended: false,
+            sweep: None,
+            next_capped_frame: Instant::now(),
             // Compiled into the binary and decoded before the window exists, so
             // the first frame already has the hand.
             hand: HandAssets::embedded(),
@@ -449,8 +471,26 @@ impl App {
     }
 
     fn benchmark_overlay(&self) -> Overlay {
+        if self.benchmark_saved.is_some()
+            && self.benchmark.result.is_some()
+            && !self.gpu_report_appended
+        {
+            return Overlay::Running("READING GPU RESULTS\nNo blocking GPU wait".into());
+        }
         if self.benchmark.active() {
-            Overlay::Running(self.benchmark.status(Instant::now()))
+            let status = self.benchmark.status(Instant::now());
+            let status = if let Some(s) = &self.sweep {
+                let i = s.report.completed_count().min(s.report.trials().len() - 1);
+                format!(
+                    "SWEEP {}/{}\n{}\n{status}",
+                    i + 1,
+                    s.report.trials().len(),
+                    s.report.trials()[i].label
+                )
+            } else {
+                status
+            };
+            Overlay::Running(status)
         } else if let Some(text) = &self.benchmark.result {
             Overlay::Report {
                 text: text.clone(),
@@ -471,7 +511,13 @@ impl App {
         if self.benchmark.active() || !self.renderer.as_ref().is_some_and(Renderer::is_ready) {
             return;
         }
-        self.benchmark_saved = Some(self.player);
+        if self.benchmark_saved.is_none() {
+            self.benchmark_saved = Some(self.player);
+        }
+        self.benchmark_run_index += 1;
+        self.benchmark_started_uptime = self.app_started.elapsed().as_secs_f64();
+        self.gpu_drain_started = None;
+        self.gpu_report_appended = false;
         self.benchmark.start(Instant::now(), anchor);
         self.benchmark_page = 0;
         self.benchmark_notice.clear();
@@ -528,6 +574,70 @@ impl App {
     }
 
     fn finish_benchmark(&mut self) {
+        if self.benchmark_saved.is_none() {
+            return;
+        }
+        if matches!(
+            self.benchmark.phase,
+            Phase::Settling | Phase::Warmup | Phase::Measuring | Phase::Pausing
+        ) {
+            return;
+        }
+        let complete = self
+            .benchmark
+            .result
+            .as_ref()
+            .is_some_and(|s| s.contains("\nstatus=complete\n"));
+        if !self.gpu_report_appended {
+            let ready = self.renderer.as_mut().is_none_or(Renderer::stop_gpu_timing);
+            let since = *self.gpu_drain_started.get_or_insert_with(Instant::now);
+            if complete && !ready && since.elapsed().as_secs_f64() < 2.0 {
+                self.benchmark.phase = Phase::Draining;
+                return;
+            }
+            self.benchmark.phase = Phase::Finished;
+            let gpu = if complete {
+                self.renderer.as_ref().map_or_else(
+                    || "gpu_timing_status=unavailable\n".into(),
+                    Renderer::gpu_timing_report,
+                )
+            } else {
+                "gpu_timing_status=not_reported_invalid_run\n".into()
+            };
+            let thermal = self.thermal_state();
+            if let Some(report) = &mut self.benchmark.result {
+                report.push_str(&gpu);
+                report.push_str(&format!("android_thermal_status_measure_end={thermal}\n"));
+            }
+            self.gpu_report_appended = true;
+            self.gpu_drain_started = None;
+        }
+        if let Some(state) = &mut self.sweep {
+            let index = state.report.completed_count();
+            let report = self.benchmark.result.as_deref().unwrap_or("");
+            let _ = state.report.record(index, report);
+            if state.stopping {
+                state.report.stop("interrupted_by_user_or_lifecycle");
+            }
+            if !state.stopping && state.report.completed_count() < state.report.trials().len() {
+                state.pause_until =
+                    Some(Instant::now() + Duration::from_secs_f64(sweep::PAUSE_SECONDS));
+                self.benchmark.phase = Phase::Pausing;
+                self.benchmark.result = None;
+                self.gpu_report_appended = false;
+                self.benchmark_overlay_key = None;
+                return;
+            }
+            self.benchmark.result = Some(state.report.render());
+            if let Some(renderer) = &mut self.renderer {
+                if let Err(error) = renderer.apply_sweep_settings(state.saved) {
+                    log::error!("Failed to restore sweep defaults: {error}");
+                }
+            }
+            self.sweep = None;
+            self.next_capped_frame = Instant::now();
+            log::info!("SWEEP restored defaults");
+        }
         let Some(saved) = self.benchmark_saved.take() else {
             return;
         };
@@ -550,7 +660,88 @@ impl App {
         self.upload_camera();
     }
 
+    fn thermal_state(&self) -> String {
+        #[cfg(target_os = "android")]
+        {
+            self.android_app
+                .as_ref()
+                .map_or_else(|| "unavailable".into(), crate::clipboard::thermal_status)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            "unsupported_platform".into()
+        }
+    }
+
+    fn start_sweep(&mut self) {
+        if self.benchmark_origin.is_none()
+            || self.benchmark.active()
+            || !self.renderer.as_ref().is_some_and(Renderer::is_ready)
+        {
+            return;
+        }
+        let renderer = self.renderer.as_ref().unwrap();
+        let saved = renderer.sweep_settings();
+        let metadata = format!(
+            "{}build_commit={}\nbuild_profile={}\nbuild_opt_level={}\n",
+            renderer.benchmark_metadata(),
+            env!("SPADY_BUILD_COMMIT"),
+            env!("SPADY_BUILD_PROFILE"),
+            env!("SPADY_BUILD_OPT_LEVEL")
+        );
+        self.sweep = Some(SweepState {
+            report: SweepReport::new(saved, &metadata),
+            saved,
+            pause_until: None,
+            stopping: false,
+        });
+        self.begin_sweep_trial();
+    }
+
+    fn begin_sweep_trial(&mut self) {
+        let Some(state) = &mut self.sweep else {
+            return;
+        };
+        let trial = state.report.trials()[state.report.completed_count()];
+        state.pause_until = None;
+        self.benchmark = Benchmark::default();
+        self.start_benchmark();
+        self.benchmark
+            .set_durations(sweep::WARMUP_SECONDS, sweep::MEASURE_SECONDS);
+        self.next_capped_frame = Instant::now();
+        if let Some(renderer) = &mut self.renderer {
+            if let Err(reason) = renderer.apply_sweep_settings(trial.settings) {
+                self.benchmark.abort(&reason);
+            }
+        }
+        let s = self.sweep.as_ref().unwrap();
+        log::info!(
+            "SWEEP trial {}/{}: {}",
+            s.report.completed_count() + 1,
+            s.report.trials().len(),
+            trial.label
+        );
+    }
+
+    fn abort_benchmark(&mut self, reason: &str) {
+        if let Some(sweep) = &mut self.sweep {
+            sweep.stopping = true;
+        }
+        if self.benchmark_saved.is_some() && self.benchmark.phase == Phase::Finished {
+            self.benchmark.phase = Phase::Draining;
+        }
+        self.benchmark.abort(reason);
+    }
+
     fn update_benchmark(&mut self, now: Instant) {
+        if self
+            .sweep
+            .as_ref()
+            .and_then(|s| s.pause_until)
+            .is_some_and(|until| now >= until)
+        {
+            self.begin_sweep_trial();
+        }
         if self.benchmark.active() {
             let (settled, failed, resident) = self
                 .streamer
@@ -558,6 +749,11 @@ impl App {
                 .map_or((false, true, 0), Streamer::benchmark_status);
             let before = self.benchmark.phase;
             self.benchmark.tick(now, settled, failed);
+            if before == Phase::Warmup && self.benchmark.phase == Phase::Measuring {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.start_gpu_timing();
+                }
+            }
             if before == Phase::Settling && self.benchmark.phase == Phase::Warmup {
                 #[cfg(target_os = "android")]
                 let device = self.android_app.as_ref().map_or_else(
@@ -568,10 +764,14 @@ impl App {
                 let device = crate::clipboard::device();
                 let anchor = self.benchmark.anchor;
                 let renderer = self.renderer.as_ref().unwrap();
+                let thermal = self.thermal_state();
                 self.benchmark.set_metadata(format!(
                     "device={}\nplatform={}\nspady_version={}\nbuild_commit={}\n\
                      build_profile={}\nbuild_opt_level={}\n\
-                     anchor_eye={:.3},{:.3},{:.3}\nresident_columns_including_air={}\n{}",
+                     anchor_eye={:.3},{:.3},{:.3}\nresident_columns_including_air={}\n{}\
+                     benchmark_run_index={}\napp_uptime_s_at_start={:.3}\nandroid_thermal_status_warmup_start={}\n\
+                     android_thermal_status_codes=0 none;1 light;2 moderate;3 severe;4 critical;5 emergency;6 shutdown\n\
+                     thermal_scope=warmup/start and result/end snapshots only; not GPU clocks or temperature\n",
                     single_line(&device),
                     env!("SPADY_BUILD_TARGET"),
                     env!("CARGO_PKG_VERSION"),
@@ -583,6 +783,7 @@ impl App {
                     anchor.z,
                     resident,
                     renderer.benchmark_metadata(),
+                    self.benchmark_run_index,self.benchmark_started_uptime,thermal,
                 ));
             }
             if self.benchmark.active() {
@@ -595,7 +796,7 @@ impl App {
                 self.upload_camera();
             }
         }
-        if !self.benchmark.active() {
+        if !self.benchmark.active() || self.benchmark.phase == Phase::Draining {
             self.finish_benchmark();
         }
         if self.benchmark.active() {
@@ -632,7 +833,8 @@ impl App {
         );
         match action {
             Some(Action::Start) => self.start_benchmark(),
-            Some(Action::Cancel) => self.benchmark.abort("cancelled_by_user"),
+            Some(Action::Sweep) => self.start_sweep(),
+            Some(Action::Cancel) => self.abort_benchmark("cancelled_by_user"),
             Some(Action::Copy) => self.copy_benchmark(),
             Some(Action::Previous) => self.benchmark_page = self.benchmark_page.saturating_sub(1),
             Some(Action::Next) => {
@@ -669,6 +871,7 @@ impl App {
         };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_view(view_projection);
+            renderer.set_camera_eye(self.player.position);
             renderer.set_hand(projection, pose, self.walk.matrix());
         }
     }
@@ -862,7 +1065,7 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        self.benchmark.abort("app_suspended");
+        self.abort_benchmark("app_suspended");
         self.finish_benchmark();
         // Android destroys the native window after this, so the surface must go
         // first. Without this the app crashes when backgrounded or locked.
@@ -889,7 +1092,7 @@ impl ApplicationHandler for App {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
                     if self.benchmark.active() {
-                        self.benchmark.abort("cancelled_by_user");
+                        self.abort_benchmark("cancelled_by_user");
                     } else if self.benchmark.result.is_some() {
                         self.benchmark = Benchmark::default();
                         self.clear_input();
@@ -913,18 +1116,18 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) | WindowEvent::Occluded(true) => {
-                self.benchmark.abort("window_not_foreground");
+                self.abort_benchmark("window_not_foreground");
                 self.clear_input();
             }
             WindowEvent::Resized(size) => {
-                self.benchmark.abort("resolution_changed");
+                self.abort_benchmark("resolution_changed");
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
                 }
                 self.upload_camera_for(size.width, size.height);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.benchmark.abort("display_density_changed");
+                self.abort_benchmark("display_density_changed");
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_benchmark_scale_factor(scale_factor as f32);
                 }
@@ -947,12 +1150,17 @@ impl ApplicationHandler for App {
                     self.pending_cpu.encode += render_cpu.encode;
                     self.pending_cpu.surface_acquire += render_cpu.surface_acquire;
                     self.pending_cpu.submit_present += render_cpu.submit_present;
+                    self.pending_cpu.gpu_readback += render_cpu.gpu_readback;
+                    self.pending_cpu.encode_world += render_cpu.encode_world;
+                    self.pending_cpu.encode_arm += render_cpu.encode_arm;
+                    self.pending_cpu.encode_hud += render_cpu.encode_hud;
+                    self.pending_cpu.encode_finish += render_cpu.encode_finish;
                     if presented {
                         self.benchmark
                             .presented_with_cpu(Instant::now(), stats, self.pending_cpu);
                         self.pending_cpu = CpuPhases::default();
                     } else if matches!(self.benchmark.phase, Phase::Warmup | Phase::Measuring) {
-                        self.benchmark.abort("surface_present_skipped");
+                        self.abort_benchmark("surface_present_skipped");
                     }
                 }
             }
@@ -974,7 +1182,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -1007,7 +1215,25 @@ impl ApplicationHandler for App {
         // suspended there is no surface, so asking for frames would be wasted.
         if self.renderer.as_ref().is_some_and(Renderer::is_ready) {
             if let Some(window) = &self.window {
-                window.request_redraw();
+                let cap = if self.benchmark.phase == Phase::Pausing {
+                    Some(10)
+                } else {
+                    self.renderer
+                        .as_ref()
+                        .and_then(|r| r.sweep_settings().fps_cap)
+                };
+                if let Some(fps) = cap {
+                    let now = Instant::now();
+                    if now >= self.next_capped_frame {
+                        window.request_redraw();
+                        self.next_capped_frame =
+                            now + Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+                    }
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_capped_frame));
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                    window.request_redraw();
+                }
             }
         }
     }

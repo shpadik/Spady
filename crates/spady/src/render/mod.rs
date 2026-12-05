@@ -37,8 +37,11 @@
 //! rate is drawn in the corner by [`hud`].
 
 pub mod benchmark_ui;
+mod gpu_timing;
 mod hand;
 mod hud;
+mod scale;
+pub mod terrain_batches;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -49,6 +52,7 @@ use std::time::Instant;
 use self::hand::HandPass;
 use crate::benchmark::{single_line, CpuPhases, DrawStats};
 use crate::hand::{HandAssets, HandPose};
+use crate::sweep::SweepSettings;
 use hud::Hud;
 
 use glam::{Mat4, Vec3};
@@ -170,6 +174,33 @@ struct Geometry {
     index_buffer: Option<wgpu::Buffer>,
     index_count: u32,
     origin_buffer: Option<wgpu::Buffer>,
+    batches: Option<Box<ColumnBatches>>,
+}
+
+/// Experimental ordering must never change the default path's primitive order.
+/// Keep its CPU vertices for future trials, but allocate its extra GPU buffer
+/// only between trials and release it when original settings are restored.
+struct ColumnBatches {
+    ranges: terrain_batches::TerrainBatches,
+    vertices: Vec<PackedMeshVertex>,
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl ColumnBatches {
+    fn enable(&mut self, device: &wgpu::Device, enabled: bool) {
+        if !enabled {
+            self.buffer = None;
+        } else if self.buffer.is_none() {
+            self.buffer = Some(wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("experimental face-batch vertices"),
+                    contents: bytemuck::cast_slice(&self.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            ));
+        }
+    }
 }
 
 /// The colour format used when drawing without a window.
@@ -240,6 +271,11 @@ pub struct Renderer {
     last_draw: DrawStats,
     presented: u64,
     last_cpu: CpuPhases,
+    gpu_timing: Option<gpu_timing::GpuTiming>,
+    settings: SweepSettings,
+    scale_pass: Option<scale::ScalePass>,
+    scaled: Option<scale::ScaledFrame>,
+    camera_eye: Option<Vec3>,
 }
 
 impl Renderer {
@@ -288,7 +324,7 @@ impl Renderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("spady device"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                 required_limits: wgpu::Limits::default(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -303,6 +339,10 @@ impl Renderer {
             hud,
         } = create_frame_targets(&device, format);
         let hand = HandPass::new(&device, &queue, format, hand_assets);
+        let gpu_timing = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| gpu_timing::GpuTiming::new(&device, &queue));
         let mut renderer = Self {
             instance,
             adapter,
@@ -328,6 +368,11 @@ impl Renderer {
             last_draw: DrawStats::default(),
             presented: 0,
             last_cpu: CpuPhases::default(),
+            gpu_timing,
+            settings: default_settings(),
+            scale_pass: None,
+            scaled: None,
+            camera_eye: None,
         };
         renderer.resume(&window)?;
         Ok(renderer)
@@ -367,7 +412,7 @@ impl Renderer {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("spady headless device"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                 required_limits: wgpu::Limits::default(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -382,6 +427,10 @@ impl Renderer {
             hud,
         } = create_frame_targets(&device, OFFSCREEN_FORMAT);
         let hand = HandPass::new(&device, &queue, OFFSCREEN_FORMAT, hand_assets);
+        let gpu_timing = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| gpu_timing::GpuTiming::new(&device, &queue));
 
         let colour = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen colour"),
@@ -442,6 +491,11 @@ impl Renderer {
             last_draw: DrawStats::default(),
             presented: 0,
             last_cpu: CpuPhases::default(),
+            gpu_timing,
+            settings: default_settings(),
+            scale_pass: None,
+            scaled: None,
+            camera_eye: None,
         })
     }
 
@@ -490,6 +544,7 @@ impl Renderer {
     /// destroyed, and a surface holding it would crash the next resume.
     pub fn suspend(&mut self) {
         self.surface = None;
+        self.scaled = None;
     }
 
     /// Whether a configured surface exists, i.e. whether [`Self::render`] would
@@ -512,6 +567,77 @@ impl Renderer {
             state.surface.configure(&self.device, &state.config);
             state.depth_view = create_depth_view(&self.device, &state.config);
         }
+        self.rebuild_scaled();
+    }
+
+    pub fn sweep_settings(&self) -> SweepSettings {
+        self.settings
+    }
+
+    /// Changes are temporary, between trials, never persisted as defaults.
+    /// Unsupported explicit present modes are rejected rather than substituted.
+    pub fn apply_sweep_settings(&mut self, settings: SweepSettings) -> Result<(), String> {
+        // Reduced-resolution trials use the surface's upscale/native HUD path.
+        // Refuse them headless instead of silently omitting that work.
+        if self.surface.is_none() && settings.scale_percent != 100 {
+            return Err("render_scale_requires_surface".into());
+        }
+        if !(1..=100).contains(&settings.scale_percent)
+            || !(1..=3).contains(&settings.max_frame_latency)
+        {
+            return Err("invalid_sweep_settings".into());
+        }
+        if let Some(state) = &mut self.surface {
+            let modes = state.surface.get_capabilities(&self.adapter).present_modes;
+            if !matches!(
+                settings.present_mode,
+                wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync
+            ) && !modes.contains(&settings.present_mode)
+            {
+                return Err("present_mode_unsupported".into());
+            }
+            state.config.present_mode = settings.present_mode;
+            state.config.desired_maximum_frame_latency = settings.max_frame_latency;
+            state.surface.configure(&self.device, &state.config);
+        }
+        self.settings = settings;
+        for geometry in self.columns.values_mut() {
+            if let Some(batches) = &mut geometry.batches {
+                batches.enable(&self.device, settings.terrain_batches);
+            }
+        }
+        self.rebuild_scaled();
+        Ok(())
+    }
+
+    fn rebuild_scaled(&mut self) {
+        if self.settings.scale_percent == 100 {
+            self.scaled = None;
+            return;
+        }
+        let (w, h, format) = if let Some(s) = &self.surface {
+            (s.config.width, s.config.height, s.config.format)
+        } else if let Some(o) = &self.offscreen {
+            (o.width, o.height, OFFSCREEN_FORMAT)
+        } else {
+            return;
+        };
+        let (w, h) = scale::scaled_dimensions(w, h, self.settings.scale_percent);
+        if self
+            .scaled
+            .as_ref()
+            .is_some_and(|s| s.width == w && s.height == h)
+        {
+            return;
+        }
+        let pass = self
+            .scale_pass
+            .get_or_insert_with(|| scale::ScalePass::new(&self.device, format));
+        self.scaled = Some(scale::ScaledFrame::new(&self.device, pass, w, h, format));
+    }
+
+    pub fn set_camera_eye(&mut self, eye: Vec3) {
+        self.camera_eye = Some(eye);
     }
 
     /// Uploads `vertices` and `indices`, replacing any previous geometry.
@@ -557,6 +683,7 @@ impl Renderer {
             index_buffer: Some(index_buffer),
             index_count: indices.len() as u32,
             origin_buffer: None,
+            batches: None,
         });
     }
 
@@ -585,6 +712,20 @@ impl Renderer {
         // uploaded vertices, not by changing triangles or the mesh's public API.
         // A tool's arbitrary triangle mesh retains its private index buffer.
         let shared = canonical_quad_vertices(&mut packed, indices);
+        let batches = if shared {
+            let mut sorted = packed.clone();
+            terrain_batches::TerrainBatches::build(&mut sorted, column).map(|ranges| {
+                let mut batches = ColumnBatches {
+                    ranges,
+                    vertices: sorted,
+                    buffer: None,
+                };
+                batches.enable(&self.device, self.settings.terrain_batches);
+                Box::new(batches)
+            })
+        } else {
+            None
+        };
         if shared && indices.len() > self.quad_index_capacity {
             let quads = (indices.len() / 6).next_power_of_two();
             let data = quad_indices(quads);
@@ -611,6 +752,7 @@ impl Renderer {
         let origin = [column.0 as f32 * 16.0, 0.0, column.1 as f32 * 16.0];
         let geometry = Geometry {
             bounds: WorldBounds::of(vertices),
+            batches,
             vertex_buffer: buffer("packed column vertices", bytemuck::cast_slice(&packed)),
             origin_buffer: Some(buffer("column origin", bytemuck::cast_slice(&origin))),
             index_buffer: (!shared).then(|| {
@@ -696,12 +838,20 @@ impl Renderer {
             .values()
             .map(|g| u64::from(g.index_count) / 3)
             .sum();
+        let settings = self.settings;
+        let (internal_w, internal_h) = self
+            .scaled
+            .as_ref()
+            .map_or((width, height), |s| (s.width, s.height));
         format!(
             "gpu_adapter={}\ngpu_backend={:?}\ngpu_device_type={:?}\n\
              gpu_vendor_device={:04x}:{:04x}\ngpu_driver={}\ngpu_driver_info={}\n\
              resolution_px={}x{}\nrender_distance_columns={}\npresent_mode_requested={}\n\
              present_modes_supported={}\npresent_mode_resolved={}\nmax_frame_latency_requested={}\n\
-             resident_nonempty_columns={}\nresident_vertex_bytes={}\nresident_triangles={}\n",
+             resident_nonempty_columns={}\nresident_vertex_bytes={}\nresident_triangles={}\n\
+             render_scale_percent={}\ninternal_resolution_px={}x{}\nfps_cap={:?}\nterrain_face_batches={}\n\
+             resident_batch_cpu_vertex_bytes={}\nresident_batch_gpu_vertex_bytes={}\n\
+             terrain_early_z=opaque no-discard replace-blend depth-write Less MSAA1\n",
             single_line(&info.name),
             info.backend,
             info.device_type,
@@ -719,6 +869,9 @@ impl Renderer {
             self.columns.len(),
             resident_bytes,
             resident_triangles,
+            settings.scale_percent, internal_w, internal_h, settings.fps_cap, settings.terrain_batches,
+            self.columns.values().filter_map(|g|g.batches.as_ref()).map(|b|b.vertices.len()*8).sum::<usize>(),
+            self.columns.values().filter_map(|g|g.batches.as_ref()).filter_map(|b|b.buffer.as_ref()).map(|b|b.size()).sum::<u64>(),
         )
     }
 
@@ -754,6 +907,11 @@ impl Renderer {
     /// simply try the next frame.
     pub fn render(&mut self) -> Result<(), String> {
         self.last_cpu = CpuPhases::default();
+        let readback_start = Instant::now();
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.poll(&self.device);
+        }
+        self.last_cpu.gpu_readback = readback_start.elapsed().as_secs_f64() * 1000.0;
         let acquire_start = Instant::now();
         let Some(state) = self.surface.as_mut() else {
             return Ok(());
@@ -781,20 +939,60 @@ impl Renderer {
         let depth = state.depth_view.clone();
         self.last_cpu.surface_acquire = acquire_start.elapsed().as_secs_f64() * 1000.0;
 
+        let scaled = self.scaled.is_some();
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.begin_frame(scaled);
+        }
         let encode_start = Instant::now();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
-        self.draw(&mut encoder, &colour, &depth);
+        let (draw_colour, draw_depth) = self.scaled.as_ref().map_or_else(
+            || (colour.clone(), depth.clone()),
+            |s| (s.colour_view.clone(), s.depth_view.clone()),
+        );
+        self.draw(&mut encoder, &draw_colour, &draw_depth);
+        if let (Some(pass), Some(target)) = (&self.scale_pass, &self.scaled) {
+            let mut output = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sweep upscale pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &colour,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.gpu_timing.as_ref().and_then(|g| g.writes(2)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.draw(&mut output, target);
+        }
+        if scaled {
+            self.draw_hud(&mut encoder, &colour);
+        }
+        if let Some(gpu) = &self.gpu_timing {
+            gpu.resolve(&mut encoder);
+        }
+        let finish_start = Instant::now();
         let commands = encoder.finish();
+        self.last_cpu.encode_finish = finish_start.elapsed().as_secs_f64() * 1000.0;
         self.last_cpu.encode = encode_start.elapsed().as_secs_f64() * 1000.0;
         let submit_start = Instant::now();
         self.queue.submit(Some(commands));
         // wgpu 30 presents through the queue rather than `SurfaceTexture`.
         self.queue.present(frame);
         self.last_cpu.submit_present = submit_start.elapsed().as_secs_f64() * 1000.0;
+        let readback_start = Instant::now();
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.submitted();
+        }
+        self.last_cpu.gpu_readback += readback_start.elapsed().as_secs_f64() * 1000.0;
         self.presented = self.presented.wrapping_add(1);
         if self.drew_column {
             if let Some(started) = self.stream_start.take() {
@@ -808,11 +1006,41 @@ impl Renderer {
         self.last_cpu
     }
 
+    /// Enabled only for benchmark intervals, never ordinary gameplay.
+    pub fn start_gpu_timing(&mut self) {
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.start();
+        }
+    }
+
+    /// Retire completed maps without waiting. App may keep drawing a results
+    /// placeholder briefly after measurement; timeout is explicit in report.
+    pub fn stop_gpu_timing(&mut self) -> bool {
+        self.gpu_timing.as_mut().is_none_or(|gpu| {
+            gpu.stop();
+            gpu.poll(&self.device);
+            gpu.pending() == 0
+        })
+    }
+
+    pub fn gpu_timing_report(&self) -> String {
+        self.gpu_timing
+            .as_ref()
+            .map_or_else(gpu_timing::unavailable, |g| g.report())
+    }
+
     /// CPU-only encode/submit timing using the shipping draw path, without
     /// readback. GPU completion is waited for AFTER the measured phases, so
     /// successive samples cannot build up an unbounded software-driver queue.
     /// No surface/present exists here; those fields stay zero, not estimates.
     pub fn measure_headless_frame(&mut self) -> Result<CpuPhases, String> {
+        self.last_cpu = CpuPhases::default();
+        let readback_start = Instant::now();
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.poll(&self.device);
+            gpu.begin_frame(false);
+        }
+        self.last_cpu.gpu_readback = readback_start.elapsed().as_secs_f64() * 1000.0;
         let offscreen = self
             .offscreen
             .as_ref()
@@ -826,18 +1054,28 @@ impl Renderer {
                 label: Some("CPU benchmark encoder"),
             });
         self.draw(&mut encoder, &colour, &depth);
+        if let Some(gpu) = &self.gpu_timing {
+            gpu.resolve(&mut encoder);
+        }
+        let finish_start = Instant::now();
         let commands = encoder.finish();
+        self.last_cpu.encode_finish = finish_start.elapsed().as_secs_f64() * 1000.0;
         let encode = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         self.queue.submit(Some(commands));
         let submit_present = start.elapsed().as_secs_f64() * 1000.0;
+        let readback_start = Instant::now();
+        if let Some(gpu) = &mut self.gpu_timing {
+            gpu.submitted();
+        }
+        self.last_cpu.gpu_readback += readback_start.elapsed().as_secs_f64() * 1000.0;
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| e.to_string())?;
         Ok(CpuPhases {
             encode,
             submit_present,
-            ..CpuPhases::default()
+            ..self.last_cpu
         })
     }
 
@@ -944,6 +1182,7 @@ impl Renderer {
         colour: &wgpu::TextureView,
         depth: &wgpu::TextureView,
     ) {
+        let world_start = Instant::now();
         // Clip W is positive view depth for the perspective camera. Sorting
         // visible column centres front-to-back improves early depth rejection;
         // coordinate tie-breaking keeps coplanar ordering deterministic.
@@ -977,11 +1216,12 @@ impl Renderer {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        // Hand clears this depth attachment before using it.
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timing.as_ref().and_then(|g| g.writes(0)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1013,7 +1253,14 @@ impl Renderer {
                 if let Some(origin) = &geometry.origin_buffer {
                     pass.set_vertex_buffer(1, origin.slice(..));
                 }
-                pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
+                let batches = if self.settings.terrain_batches && self.camera_eye.is_some() {
+                    geometry.batches.as_ref().filter(|b| b.buffer.is_some())
+                } else {
+                    None
+                };
+                let vertices =
+                    batches.map_or(&geometry.vertex_buffer, |b| b.buffer.as_ref().unwrap());
+                pass.set_vertex_buffer(0, vertices.slice(..));
                 if let Some(indices) = &geometry.index_buffer {
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     shared_indices_bound = false;
@@ -1027,7 +1274,27 @@ impl Renderer {
                     );
                     shared_indices_bound = true;
                 }
+                if let (Some(batches), Some(eye)) = (batches, self.camera_eye) {
+                    let mut drew = false;
+                    for range in batches.ranges.visible_ranges(eye, self.view_projection) {
+                        let vertices = u64::from(range.end - range.start);
+                        pass.draw_indexed(
+                            0..((range.end - range.start) / 4 * 6),
+                            range.start as i32,
+                            0..1,
+                        );
+                        self.last_draw.draw_calls += 1;
+                        self.last_draw.vertices += vertices;
+                        self.last_draw.triangles += vertices / 2;
+                        self.last_draw.vertex_bytes += vertices * 8;
+                        drew = true;
+                    }
+                    self.last_draw.columns += u64::from(drew);
+                    self.drew_column |= drew;
+                    continue;
+                }
                 pass.draw_indexed(0..geometry.index_count, 0, 0..1);
+                self.last_draw.draw_calls += 1;
                 self.last_draw.columns += 1;
                 self.last_draw.triangles += u64::from(geometry.index_count) / 3;
                 self.last_draw.vertex_bytes += geometry.vertex_buffer.size();
@@ -1040,10 +1307,12 @@ impl Renderer {
                 self.drew_column |= geometry.index_count > 0;
             }
         }
+        self.last_cpu.encode_world = world_start.elapsed().as_secs_f64() * 1000.0;
 
         // The arm is drawn after the world, with the depth buffer cleared and
         // its own depth writes enabled, so world blocks cannot hide the arm
         // and the arm's nearer faces still hide its farther faces.
+        let arm_start = Instant::now();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hand pass"),
@@ -1060,20 +1329,30 @@ impl Renderer {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        // HUD has no depth attachment; next frame clears it.
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gpu_timing.as_ref().and_then(|g| g.writes(1)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             self.hand.draw(&mut pass);
         }
+        self.last_cpu.encode_arm = arm_start.elapsed().as_secs_f64() * 1000.0;
+        if self.scaled.is_none() {
+            self.draw_hud(encoder, colour);
+        }
+    }
 
+    /// UI stays native-resolution even in opt-in reduced-world trials. This
+    /// preserves text sharpness, touch target alignment and HUD workload.
+    fn draw_hud(&mut self, encoder: &mut wgpu::CommandEncoder, colour: &wgpu::TextureView) {
         // The overlay is a separate pass so it can ignore depth and blend over
         // the finished frame instead of being occluded by the world. Its size
         // is the frame's, so the crosshair can stay square in pixels.
+        let hud_start = Instant::now();
         let (frame_width, frame_height) = self
             .surface
             .as_ref()
@@ -1104,12 +1383,26 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self
+                    .gpu_timing
+                    .as_ref()
+                    .and_then(|g| g.writes(if self.scaled.is_some() { 3 } else { 2 })),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             self.hud.draw(&mut pass);
         }
+        self.last_cpu.encode_hud = hud_start.elapsed().as_secs_f64() * 1000.0;
+    }
+}
+
+fn default_settings() -> SweepSettings {
+    SweepSettings {
+        scale_percent: 100,
+        max_frame_latency: 2,
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        fps_cap: None,
+        terrain_batches: false,
     }
 }
 

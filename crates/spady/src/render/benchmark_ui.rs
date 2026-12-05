@@ -19,6 +19,7 @@ pub enum Overlay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Start,
+    Sweep,
     Cancel,
     Copy,
     Previous,
@@ -80,6 +81,11 @@ impl Layout {
             h: 44.0 * self.scale,
         }
     }
+    fn sweep_button(&self) -> Rect {
+        let mut r = self.button(false);
+        r.y += 54.0 * self.scale;
+        r
+    }
     fn columns(&self) -> usize {
         ((self.width - 4.0 * self.margin) / (16.0 * self.scale)).max(1.0) as usize
     }
@@ -119,6 +125,7 @@ pub fn action_at(
     let l = Layout::new(width, height, scale);
     match overlay {
         Overlay::Button if l.button(false).contains(x, y) => Some(Action::Start),
+        Overlay::Button if l.sweep_button().contains(x, y) => Some(Action::Sweep),
         Overlay::Running(_) if l.button(true).contains(x, y) => Some(Action::Cancel),
         Overlay::Report { .. } => [Action::Copy, Action::Previous, Action::Next, Action::Close]
             .into_iter()
@@ -194,6 +201,17 @@ fn geometry(overlay: &Overlay, width: u32, height: u32, scale: f32) -> Vec<HudVe
                 r.y + 14.0 * l.scale,
                 &mut out,
             );
+            if matches!(overlay, Overlay::Button) {
+                let r = l.sweep_button();
+                rect(&l, r, dark, &mut out);
+                text(
+                    &l,
+                    "SWEEP",
+                    r.x + 12.0 * l.scale,
+                    r.y + 14.0 * l.scale,
+                    &mut out,
+                );
+            }
         }
         Overlay::Report {
             text: report,
@@ -323,6 +341,18 @@ mod tests {
                 Some(Action::Start)
             );
             assert_eq!(action_at(&Overlay::Button, w, h, 1.0, 0.0, 0.0), None);
+            let sweep = l.sweep_button();
+            assert_eq!(
+                action_at(
+                    &Overlay::Button,
+                    w,
+                    h,
+                    1.0,
+                    (sweep.x + 1.0).into(),
+                    (sweep.y + 1.0).into()
+                ),
+                Some(Action::Sweep)
+            );
             let report = Overlay::Report {
                 text: "result".into(),
                 page: 0,

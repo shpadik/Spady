@@ -102,6 +102,12 @@ fn main() {
     if let Some(i) = args.iter().position(|s| s == "--gpu") {
         let mut renderer =
             Renderer::new_headless(640, 360, &HandAssets::embedded()).expect("headless adapter");
+        renderer.set_camera_eye(eye);
+        if args.iter().any(|s| s == "--batches") {
+            let mut settings = renderer.sweep_settings();
+            settings.terrain_batches = true;
+            renderer.apply_sweep_settings(settings).unwrap();
+        }
         renderer.set_view(view);
         renderer.set_fps(0.0);
         for (column, mesh) in &meshes {
@@ -117,11 +123,31 @@ fn main() {
         }
         println!("offscreen_render_plus_readback_ms_mean={:.3} (software adapter, NOT device FPS or CPU-only frame time)",start.elapsed().as_secs_f64()*100.0);
         std::fs::write(&args[i + 1], &frame.unwrap().pixels).unwrap();
+        // Also prove conservative section/direction culling from four headings.
+        for direction in 0..4 {
+            let yaw = direction as f32 * std::f32::consts::FRAC_PI_2;
+            let forward = Vec3::new(yaw.sin(), -10_f32.to_radians().sin(), -yaw.cos());
+            renderer.set_view(
+                Mat4::perspective_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1, 240.0)
+                    * Mat4::look_at_rh(eye, eye + forward, Vec3::Y),
+            );
+            std::fs::write(
+                format!("{}.yaw{direction}", args[i + 1]),
+                renderer.render_to_rgba().unwrap().pixels,
+            )
+            .unwrap();
+        }
     }
     let _ = std::mem::size_of::<MeshVertex>();
     if args.iter().any(|s| s == "--cpu") {
         let mut renderer =
             Renderer::new_headless(640, 360, &HandAssets::embedded()).expect("headless adapter");
+        renderer.set_camera_eye(eye);
+        if args.iter().any(|s| s == "--batches") {
+            let mut settings = renderer.sweep_settings();
+            settings.terrain_batches = true;
+            renderer.apply_sweep_settings(settings).unwrap();
+        }
         println!("{}", renderer.benchmark_metadata());
         let upload = Instant::now();
         for (column, mesh) in &meshes {
@@ -134,6 +160,9 @@ fn main() {
         let mut samples = Vec::with_capacity(600);
         let mut submitted = [0_u64; 4];
         for frame in 0..660 {
+            if frame == 59 && args.iter().any(|s| s == "--timings") {
+                renderer.start_gpu_timing();
+            }
             let start = Instant::now();
             let yaw = (frame % 600) as f32 / 600.0 * std::f32::consts::TAU;
             let direction = Vec3::new(yaw.sin(), -10_f32.to_radians().sin(), -yaw.cos());
@@ -160,7 +189,8 @@ fn main() {
             }
         }
         println!("CPU_BENCH_V1 frames=600 warmup=60 resolution=640x360 render_distance=12 profile={} opt_level={}",env!("SPADY_BUILD_PROFILE"),env!("SPADY_BUILD_OPT_LEVEL"));
-        let total: Vec<_> = samples.iter().map(|p| p.iter().sum()).collect();
+        // Encode subphases are subsets, not additional CPU work.
+        let total: Vec<_> = samples.iter().map(|p| p[..6].iter().sum()).collect();
         let (mean, p99) = phase_mean_p99(&total);
         println!("cpu_frame_ms_mean={mean:.6} cpu_frame_ms_p99={p99:.6}");
         for (i, name) in CPU_PHASE_NAMES.iter().enumerate() {
@@ -171,5 +201,17 @@ fn main() {
         println!("submitted_columns_mean={:.3} submitted_triangles_mean={:.3} submitted_vertices_mean={:.3} submitted_vertex_bytes_mean={:.3}",
             submitted[0] as f64/600.0,submitted[1] as f64/600.0,submitted[2] as f64/600.0,submitted[3] as f64/600.0);
         println!("scope=CPU camera/uniform + encode + submit; GPU wait excluded; no surface/acquire/present/readback; no per-frame streaming/uploads; NOT phone FPS");
+        if args.iter().any(|s| s == "--timings") {
+            assert!(renderer.stop_gpu_timing());
+            let report = renderer.gpu_timing_report();
+            if report.contains("gpu_timing_status=complete") {
+                assert!(report.contains("gpu_eligible_intervals=600\n"));
+                assert!(report.contains("gpu_samples_requested=150\n"));
+                assert!(report.contains("gpu_samples=150\n"));
+            } else {
+                assert!(report.contains("gpu_timing_status=unsupported"), "{report}");
+            }
+            println!("{report}");
+        }
     }
 }

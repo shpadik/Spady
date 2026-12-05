@@ -131,6 +131,10 @@ pub(crate) struct HandPass {
     mesh: Mesh,
     /// Scratch for the posed vertices, reused so a frame does not allocate.
     posed: Mesh,
+    /// Camera rotation does not change camera-space arm vertices. Especially
+    /// during a stationary panorama, do not allocate two queue staging writes
+    /// for the exact same projection/pose/bob every frame.
+    last_state: Option<(Mat4, HandPose, Mat4)>,
 }
 
 impl HandPass {
@@ -298,6 +302,7 @@ impl HandPass {
             rig: assets.rig.clone(),
             mesh: assets.mesh.clone(),
             posed: Mesh::default(),
+            last_state: None,
         }
     }
 
@@ -313,6 +318,11 @@ impl HandPass {
         pose: HandPose,
         motion: Mat4,
     ) {
+        let state = (projection, pose, motion);
+        if self.last_state == Some(state) {
+            return;
+        }
+        self.last_state = Some(state);
         queue.write_buffer(
             &self.uniform,
             0,
