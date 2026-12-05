@@ -61,7 +61,7 @@ struct Queue {
 pub struct PreparedColumn {
     /// Location of the independently uploadable geometry and collision bits.
     pub column: Column,
-    /// Geometry; each subchunk's border faces match the static mesher exactly.
+    /// Geometry with buried section and adjacent-column faces removed.
     pub mesh: Mesh,
     /// Solid bits, already built on a worker.
     pub collision: Collision,
@@ -147,8 +147,26 @@ impl Streamer {
                             .read_column_timed(column.0, column.1)
                             .map_err(|e| e.to_string())
                             .map(|(world, read, decode)| {
+                                // The database is immutable. Read a one-column halo
+                                // now instead of retaining decoded terrain or racing
+                                // remesh jobs against GPU residency on load/unload.
+                                // A failed halo is conservative air, never a hole.
+                                let halo_start = Instant::now();
+                                let mut halo = Vec::new();
+                                if !world.chunks.is_empty() {
+                                    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                        match reader.read_column(column.0 + dx, column.1 + dz) {
+                                            Ok(neighbor) => halo.extend(neighbor.chunks),
+                                            Err(error) => log::warn!(
+                                                "Halo {:?}: {error}",
+                                                (column.0 + dx, column.1 + dz)
+                                            ),
+                                        }
+                                    }
+                                }
+                                let halo_time = halo_start.elapsed();
                                 let start = Instant::now();
-                                let mesh = mesher.mesh(&world.chunks);
+                                let mesh = mesher.mesh_with_neighbors(&world.chunks, &halo);
                                 let mesh_time = start.elapsed();
                                 let collision = Collision::from_world(&world);
                                 PreparedColumn {
@@ -156,7 +174,7 @@ impl Streamer {
                                     mesh,
                                     collision,
                                     micros: [
-                                        read.as_secs_f64() * 1e6,
+                                        (read + halo_time).as_secs_f64() * 1e6,
                                         decode.as_secs_f64() * 1e6,
                                         mesh_time.as_secs_f64() * 1e6,
                                     ],

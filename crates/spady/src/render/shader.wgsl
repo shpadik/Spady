@@ -60,8 +60,7 @@ fn block_color(id: u32) -> vec3<f32> {
     return vec3<f32>(0.5, 0.5, 0.5);
 }
 
-@vertex
-fn vs_main(in: VertexInput) -> VertexOutput {
+fn shade_vertex(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
     // Normals arrive unit length from the mesher; normalizing again is cheap
@@ -70,6 +69,35 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     let shade = AMBIENT + (1.0 - AMBIENT) * lambert;
     out.color = block_color(in.block_id) * shade;
     return out;
+}
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    return shade_vertex(in);
+}
+
+// Runtime terrain fetches eight bytes per vertex and one origin per column.
+// Integer shifts preserve block corners exactly; no float quantization or
+// interpolated normals/material IDs are introduced by the packed path.
+struct PackedInput {
+    @location(0) geometry: u32,
+    @location(1) block_id: u32,
+    @location(2) origin: vec3<f32>,
+};
+
+@vertex
+fn vs_packed(in: PackedInput) -> VertexOutput {
+    let bits = in.geometry;
+    let local = vec3<f32>(f32(bits & 31u), f32(i32((bits >> 10u) & 8191u) - 2048), f32((bits >> 5u) & 31u));
+    let normals = array<vec3<f32>, 6>(
+        vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, -1.0));
+    var unpacked: VertexInput;
+    unpacked.position = in.origin + local;
+    unpacked.normal = normals[(bits >> 23u) & 7u];
+    unpacked.block_id = in.block_id;
+    return shade_vertex(unpacked);
 }
 
 @fragment

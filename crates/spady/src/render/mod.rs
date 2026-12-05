@@ -50,7 +50,7 @@ use crate::hand::{HandAssets, HandPose};
 use hud::Hud;
 
 use glam::{Mat4, Vec3};
-use spady_world::MeshVertex;
+use spady_world::{mesh::PackedMeshVertex, MeshVertex};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
@@ -166,6 +166,7 @@ struct Geometry {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    origin_buffer: Option<wgpu::Buffer>,
 }
 
 /// The colour format used when drawing without a window.
@@ -200,6 +201,7 @@ struct Offscreen {
 /// the frame is going.
 struct FrameTargets {
     pipeline: wgpu::RenderPipeline,
+    packed_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     hud: Hud,
@@ -212,9 +214,11 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    packed_pipeline: wgpu::RenderPipeline,
     /// `None` until the world finishes loading; the frame is then sky only.
     geometry: Option<Geometry>,
     columns: HashMap<(i32, i32), Geometry>,
+    visible_columns: Vec<((i32, i32), f32)>,
     view_projection: Mat4,
     stream_start: Option<Instant>,
     drew_column: bool,
@@ -285,6 +289,7 @@ impl Renderer {
 
         let FrameTargets {
             pipeline,
+            packed_pipeline,
             camera_buffer,
             bind_group,
             hud,
@@ -296,8 +301,10 @@ impl Renderer {
             device,
             queue,
             pipeline,
+            packed_pipeline,
             geometry: None,
             columns: HashMap::new(),
+            visible_columns: Vec::new(),
             view_projection: Mat4::IDENTITY,
             stream_start: None,
             drew_column: false,
@@ -356,6 +363,7 @@ impl Renderer {
 
         let FrameTargets {
             pipeline,
+            packed_pipeline,
             camera_buffer,
             bind_group,
             hud,
@@ -397,8 +405,10 @@ impl Renderer {
             device,
             queue,
             pipeline,
+            packed_pipeline,
             geometry: None,
             columns: HashMap::new(),
+            visible_columns: Vec::new(),
             view_projection: Mat4::IDENTITY,
             stream_start: None,
             drew_column: false,
@@ -528,6 +538,7 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: indices.len() as u32,
+            origin_buffer: None,
         });
     }
 
@@ -538,12 +549,45 @@ impl Renderer {
             self.remove_column(column);
             return;
         }
-        // Reuse the legacy uploader without discarding the screenshot harness's
-        // static geometry. Runtime terrain is always stored by column.
-        let static_geometry = self.geometry.take();
-        self.set_geometry(vertices, indices);
-        let geometry = self.geometry.take().unwrap();
-        self.geometry = static_geometry;
+        let packed: Option<Vec<_>> = vertices
+            .iter()
+            .map(|&v| PackedMeshVertex::pack(v, column))
+            .collect();
+        let Some(packed) = packed else {
+            // Public tool callers may supply non-integer or non-column geometry.
+            // Keep that supported, never silently truncate a coordinate.
+            let static_geometry = self.geometry.take();
+            self.set_geometry(vertices, indices);
+            let geometry = self.geometry.take().unwrap();
+            self.geometry = static_geometry;
+            self.columns.insert(column, geometry);
+            return;
+        };
+        let buffer = |label, bytes: &[u8]| {
+            wgpu::util::DeviceExt::create_buffer_init(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )
+        };
+        let origin = [column.0 as f32 * 16.0, 0.0, column.1 as f32 * 16.0];
+        let geometry = Geometry {
+            bounds: WorldBounds::of(vertices),
+            vertex_buffer: buffer("packed column vertices", bytemuck::cast_slice(&packed)),
+            origin_buffer: Some(buffer("column origin", bytemuck::cast_slice(&origin))),
+            index_buffer: wgpu::util::DeviceExt::create_buffer_init(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("column indices"),
+                    contents: bytemuck::cast_slice(indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ),
+            index_count: indices.len() as u32,
+        };
         self.columns.insert(column, geometry);
     }
 
@@ -741,6 +785,22 @@ impl Renderer {
         colour: &wgpu::TextureView,
         depth: &wgpu::TextureView,
     ) {
+        // Clip W is positive view depth for the perspective camera. Sorting
+        // visible column centres front-to-back improves early depth rejection;
+        // coordinate tie-breaking keeps coplanar ordering deterministic.
+        self.visible_columns.clear();
+        self.visible_columns.extend(
+            self.columns
+                .iter()
+                .filter(|(_, g)| g.bounds.in_frustum(self.view_projection))
+                .map(|(&key, g)| {
+                    (
+                        key,
+                        (self.view_projection * g.bounds.center().extend(1.0)).w,
+                    )
+                }),
+        );
+        self.visible_columns.sort_unstable_by(front_to_back);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world pass"),
@@ -770,9 +830,19 @@ impl Renderer {
             // Before the world arrives there is nothing to bind; the pass still
             // clears the colour and depth targets, which is the sky.
             self.drew_column = false;
-            for geometry in self.geometry.iter().chain(self.columns.values()) {
+            for geometry in self.geometry.iter().chain(
+                self.visible_columns
+                    .iter()
+                    .map(|(key, _)| &self.columns[key]),
+            ) {
                 if !geometry.bounds.in_frustum(self.view_projection) {
                     continue;
+                }
+                if let Some(origin) = &geometry.origin_buffer {
+                    pass.set_pipeline(&self.packed_pipeline);
+                    pass.set_vertex_buffer(1, origin.slice(..));
+                } else {
+                    pass.set_pipeline(&self.pipeline);
                 }
                 pass.set_vertex_buffer(0, geometry.vertex_buffer.slice(..));
                 pass.set_index_buffer(geometry.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -908,58 +978,89 @@ fn create_frame_targets(device: &wgpu::Device, format: wgpu::TextureFormat) -> F
         attributes: &ATTRIBUTES,
     };
 
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("spady pipeline"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(vertex_layout)],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            // Every quad is emitted winding counter-clockwise around its
-            // outward normal, which `every_triangle_winds_outwards_around_its_normal`
-            // in `spady-world` checks. So the half of the world that faces away
-            // from the camera can be dropped before it is rasterised, instead of
-            // being shaded only to fail the depth test.
-            cull_mode: Some(wgpu::Face::Back),
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    const PACKED_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Uint32, 1 => Uint32];
+    const ORIGIN_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Float32x3];
+    let packed_layout = wgpu::VertexBufferLayout {
+        array_stride: size_of::<PackedMeshVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PACKED_ATTRIBUTES,
+    };
+    let origin_layout = wgpu::VertexBufferLayout {
+        array_stride: 12,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ORIGIN_ATTRIBUTES,
+    };
+    let legacy_buffers = [Some(vertex_layout)];
+    let packed_buffers = [Some(packed_layout), Some(origin_layout)];
+    // Both layouts share fragment/depth/culling state. Only the input decoder
+    // changes, so the screenshot/tool fallback cannot drift visually.
+    let make_pipeline = |packed| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spady pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(if packed { "vs_packed" } else { "vs_main" }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: if packed {
+                    &packed_buffers
+                } else {
+                    &legacy_buffers
+                },
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                // Every quad is emitted winding counter-clockwise around its
+                // outward normal, which `every_triangle_winds_outwards_around_its_normal`
+                // in `spady-world` checks. So the half of the world that faces away
+                // from the camera can be dropped before it is rasterised, instead of
+                // being shaded only to fail the depth test.
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
 
-    let hud = Hud::new(&device, format);
+    let pipeline = make_pipeline(false);
+    let packed_pipeline = make_pipeline(true);
+    let hud = Hud::new(device, format);
     FrameTargets {
         pipeline,
+        packed_pipeline,
         camera_buffer,
         bind_group,
         hud,
     }
+}
+
+/// View-depth ordering, with stable spatial ties independent of HashMap seeds.
+fn front_to_back(a: &((i32, i32), f32), b: &((i32, i32), f32)) -> std::cmp::Ordering {
+    a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0))
 }
 
 fn create_depth_view(
@@ -1061,6 +1162,21 @@ mod tests {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
+
+    #[test]
+    fn visible_columns_sort_near_to_far_with_deterministic_ties() {
+        let mut columns = [
+            ((2, 3), 20.0),
+            ((1, 3), 2.0),
+            ((-1, 3), 2.0),
+            ((0, 0), -1.0),
+        ];
+        columns.sort_unstable_by(front_to_back);
+        assert_eq!(
+            columns.map(|(key, _)| key),
+            [(0, 0), (-1, 3), (1, 3), (2, 3)]
+        );
+    }
 
     #[test]
     fn column_bounds_are_culled_against_wgpu_clip_planes() {
