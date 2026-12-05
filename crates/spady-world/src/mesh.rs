@@ -554,7 +554,9 @@ mod tests {
     /// Quads as `(block_id, normal, min corner, max corner)`.
     fn quads(mesh: &Mesh) -> Vec<(u32, Vec3, Vec3, Vec3)> {
         mesh.indices
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|indices| {
                 let first = mesh.vertices[indices[0] as usize];
                 let mut min = first.position;
@@ -937,7 +939,7 @@ mod tests {
         let mesh = mesh_layer(&layer_of(grid_with(&blocks)), Vec3::ZERO);
         assert!(mesh.quad_count() > 6);
 
-        for triangle in mesh.indices.chunks_exact(3) {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
             let a = mesh.vertices[triangle[0] as usize];
             let b = mesh.vertices[triangle[1] as usize];
             let c = mesh.vertices[triangle[2] as usize];
